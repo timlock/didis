@@ -1,373 +1,11 @@
-use std::fmt::{self, Display, Formatter};
-use std::num::ParseIntError;
-use std::str::Utf8Error;
-use std::string::FromUtf8Error;
-use std::{error, str};
-use std::{io, mem};
+use crate::resp::{Error, ParsedValue, Reference, Value};
+use std::mem;
 
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub enum ValOrRef<'a> {
-    Val(Value),
-    Ref(Reference<'a>),
-}
-
-impl<'a> ValOrRef<'a> {
-    pub fn to_bytes(self) -> Vec<u8> {
-        match self {
-            ValOrRef::Val(value) => value.to_bytes(),
-            ValOrRef::Ref(reference) => reference.to_bytes(),
-        }
-    }
-
-    pub fn as_ref(&self) -> Reference<'_> {
-        match self {
-            ValOrRef::Val(value) => value.as_reference(),
-            ValOrRef::Ref(reference) => reference.clone(),
-        }
-    }
-
-    pub fn to_value(self) -> Value {
-        match self {
-            ValOrRef::Val(value) => value,
-            ValOrRef::Ref(reference) => reference.to_value(),
-        }
-    }
-}
-
-impl<'a> Display for ValOrRef<'a> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            ValOrRef::Val(value) => value.fmt(f),
-            ValOrRef::Ref(reference) => reference.fmt(f),
-        }
-    }
-}
-
-impl<'a> From<Value> for ValOrRef<'a> {
-    fn from(value: Value) -> Self {
-        ValOrRef::Val(value)
-    }
-}
-
-impl<'a> From<Reference<'a>> for ValOrRef<'a> {
-    fn from(value: Reference<'a>) -> Self {
-        ValOrRef::Ref(value)
-    }
-}
-
-#[derive(Debug)]
-pub enum Error {
-    FromUtf8(FromUtf8Error),
-    Utf8(Utf8Error),
-    ParseInt(ParseIntError),
-    LengthMismatch,
-    Io(io::Error),
-    UnknownResp(u8),
-    InvalidToken(u8),
-}
-
-impl error::Error for Error {}
-
-impl Display for Error {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::FromUtf8(e) => e.fmt(f),
-            Error::Utf8(e) => e.fmt(f),
-            Error::ParseInt(e) => e.fmt(f),
-            Error::LengthMismatch => write!(f, "Length does not match"),
-            Error::Io(error) => write!(f, "IO error: {error}"),
-            Error::UnknownResp(byte) => write!(f, "Unknown resp type: {}", byte),
-            Error::InvalidToken(token) => write!(f, "Invalid token: {}", token),
-        }
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(value: io::Error) -> Self {
-        Error::Io(value)
-    }
-}
-
-impl From<Utf8Error> for Error {
-    fn from(value: Utf8Error) -> Self {
-        Error::Utf8(value)
-    }
-}
-impl From<FromUtf8Error> for Error {
-    fn from(value: FromUtf8Error) -> Self {
-        Error::FromUtf8(value)
-    }
-}
-
-impl From<ParseIntError> for Error {
-    fn from(value: ParseIntError) -> Self {
-        Error::ParseInt(value)
-    }
-}
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub enum Value {
-    SimpleString(String),
-    SimpleError(String),
-    Integer(i64),
-    BulkString(String),
-    Array(Vec<Value>),
-    Push(Vec<Value>),
-    Null,
-}
-
-impl Value {
-    pub fn ok() -> Value {
-        Value::SimpleString("OK".to_string())
-    }
-
-    pub fn bulk_string(value: &str) -> Value {
-        Value::BulkString(value.to_string())
-    }
-
-    pub fn simple_error(value: &str) -> Value {
-        Value::SimpleError(value.to_string())
-    }
-
-    pub fn to_bytes(self) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        const CRLF: &[u8; 2] = b"\r\n";
-        match self {
-            Value::SimpleString(s) => {
-                bytes.push(b'+');
-                bytes.extend_from_slice(s.as_bytes());
-                bytes.extend_from_slice(CRLF);
-            }
-            Value::SimpleError(s) => {
-                bytes.push(b'-');
-                bytes.extend_from_slice(s.as_bytes());
-                bytes.extend_from_slice(CRLF);
-            }
-            Value::Integer(i) => {
-                bytes.push(b':');
-                bytes.extend_from_slice(i.to_string().as_bytes());
-                bytes.extend_from_slice(CRLF);
-            }
-            Value::BulkString(b) => {
-                bytes.push(b'$');
-                bytes.extend_from_slice(b.len().to_string().as_bytes());
-                bytes.extend_from_slice(CRLF);
-                bytes.extend_from_slice(b.as_bytes());
-                bytes.extend_from_slice(CRLF);
-            }
-            Value::Array(resps) => {
-                bytes.push(b'*');
-                bytes.extend_from_slice(resps.len().to_string().as_bytes());
-                bytes.extend_from_slice(CRLF);
-                for resp in resps {
-                    let serialized = resp.to_bytes();
-                    bytes.extend_from_slice(&serialized);
-                }
-            }
-            Value::Push(resps) => {
-                bytes.push(b'>');
-                bytes.extend_from_slice(resps.len().to_string().as_bytes());
-                bytes.extend_from_slice(CRLF);
-                for resp in resps {
-                    let serialized = resp.to_bytes();
-                    bytes.extend_from_slice(&serialized);
-                }
-            }
-            Value::Null => bytes.extend_from_slice(b"*-1\r\n"),
-        }
-        bytes
-    }
-
-    pub fn as_reference(&self) -> Reference<'_> {
-        match self {
-            Value::SimpleString(value) => Reference::SimpleString(value),
-            Value::SimpleError(value) => Reference::SimpleError(value),
-            Value::Integer(value) => Reference::Integer(*value),
-            Value::BulkString(value) => Reference::BulkString(value),
-            Value::Array(value) => {
-                Reference::Array(value.iter().map(Value::as_reference).collect())
-            }
-            Value::Push(value) => Reference::Push(value.iter().map(Value::as_reference).collect()),
-            Value::Null => Reference::Null,
-        }
-    }
-}
-
-impl Display for Value {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Value::SimpleString(value) => write!(f, "+{}\\r\\n", value),
-            Value::SimpleError(value) => write!(f, "-{}\\r\\n", value),
-            Value::Integer(value) => write!(f, ":{}\\r\\n", value),
-            Value::BulkString(value) => {
-                if value.len() < 32 {
-                    write!(f, "${}\\r\\n{}\\r\\n", value.len(), value)
-                } else {
-                    write!(
-                        f,
-                        "${}\\r\\n{}...(shortened)\\r\\n",
-                        value.len(),
-                        &value[..32]
-                    )
-                }
-            }
-            Value::Array(values) => {
-                write!(f, "*{}\\r\\n", values.len())?;
-                for value in values {
-                    write!(f, "{}", value)?;
-                }
-                write!(f, "\\r\\n",)
-            }
-            Value::Push(values) => {
-                write!(f, ">{}\\r\\n", values.len())?;
-                for value in values {
-                    write!(f, "{}", value)?;
-                }
-                write!(f, "\\r\\n",)
-            }
-            Value::Null => write!(f, "_\\r\\n"),
-        }
-    }
-}
-
-impl<T> From<T> for Value
-where
-    T: error::Error,
-{
-    fn from(value: T) -> Self {
-        Value::SimpleError(value.to_string())
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub enum Reference<'a> {
-    SimpleString(&'a str),
-    SimpleError(&'a str),
-    Integer(i64),
-    BulkString(&'a str),
-    Array(Vec<Reference<'a>>),
-    Push(Vec<Reference<'a>>),
-    Null,
-}
-
-impl<'a> Reference<'a> {
-    pub fn ok() -> Reference<'a> {
-        Reference::SimpleString("OK")
-    }
-
-    pub fn to_bytes(self) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        const CRLF: &[u8; 2] = b"\r\n";
-        match self {
-            Reference::SimpleString(s) => {
-                bytes.push(b'+');
-                bytes.extend_from_slice(s.as_bytes());
-                bytes.extend_from_slice(CRLF);
-            }
-            Reference::SimpleError(s) => {
-                bytes.push(b'-');
-                bytes.extend_from_slice(s.as_bytes());
-                bytes.extend_from_slice(CRLF);
-            }
-            Reference::Integer(i) => {
-                bytes.push(b':');
-                bytes.extend_from_slice(i.to_string().as_bytes());
-                bytes.extend_from_slice(CRLF);
-            }
-            Reference::BulkString(b) => {
-                bytes.push(b'$');
-                bytes.extend_from_slice(b.len().to_string().as_bytes());
-                bytes.extend_from_slice(CRLF);
-                bytes.extend_from_slice(b.as_bytes());
-                bytes.extend_from_slice(CRLF);
-            }
-            Reference::Array(resps) => {
-                bytes.push(b'*');
-                bytes.extend_from_slice(resps.len().to_string().as_bytes());
-                bytes.extend_from_slice(CRLF);
-                for resp in resps {
-                    let serialized = resp.to_bytes();
-                    bytes.extend_from_slice(&serialized);
-                }
-            }
-            Reference::Push(resps) => {
-                bytes.push(b'>');
-                bytes.extend_from_slice(resps.len().to_string().as_bytes());
-                bytes.extend_from_slice(CRLF);
-                for resp in resps {
-                    let serialized = resp.to_bytes();
-                    bytes.extend_from_slice(&serialized);
-                }
-            }
-            Reference::Null => bytes.extend_from_slice(b"*-1\r\n"),
-        }
-        bytes
-    }
-
-    pub fn to_value(self) -> Value {
-        match self {
-            Reference::SimpleString(value) => Value::SimpleString(value.to_owned()),
-            Reference::SimpleError(value) => Value::SimpleError(value.to_owned()),
-            Reference::Integer(value) => Value::Integer(value),
-            Reference::BulkString(value) => Value::BulkString(value.to_owned()),
-            Reference::Array(values) => {
-                let values = values.into_iter().map(|value| value.to_value()).collect();
-                Value::Array(values)
-            }
-            Reference::Push(values) => {
-                let values = values.into_iter().map(|value| value.to_value()).collect();
-                Value::Push(values)
-            }
-            Reference::Null => Value::Null,
-        }
-    }
-}
-impl<'a> Display for Reference<'a> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Reference::SimpleString(value) => write!(f, "+{}\\r\\n", value),
-            Reference::SimpleError(value) => write!(f, "-{}\\r\\n", value),
-            Reference::Integer(value) => write!(f, ":{}\\r\\n", value),
-            Reference::BulkString(value) => {
-                if value.len() < 32 {
-                    write!(f, "${}\\r\\n{}\\r\\n", value.len(), value)
-                } else {
-                    write!(
-                        f,
-                        "${}\\r\\n{}...(shortened)\\r\\n",
-                        value.len(),
-                        &value[..32]
-                    )
-                }
-            }
-            Reference::Array(values) => {
-                write!(f, "*{}\\r\\n", values.len())?;
-                for value in values {
-                    write!(f, "{}", value)?;
-                }
-                write!(f, "\\r\\n",)
-            }
-            Reference::Push(values) => {
-                write!(f, ">{}\\r\\n", values.len())?;
-                for value in values {
-                    write!(f, "{}", value)?;
-                }
-                write!(f, "\\r\\n",)
-            }
-            Reference::Null => write!(f, "_\\r\\n"),
-        }
-    }
-}
-
-pub enum ParsedValue<'a, C, I> {
-    Complete(C, &'a [u8]),
-    Incomplete(I),
-}
-
-pub fn parse(value: &[u8]) -> Result<ParsedValue<'_, Reference<'_>, Parser>, Error> {
+pub fn parse(value: &[u8]) -> Result<ParsedValue<'_, Reference<'_>, StreamingParser>, Error> {
     match expect_value(value)? {
         Some((value_ref, remaining)) => Ok(ParsedValue::Complete(value_ref, remaining)),
         None => {
-            let mut parser = Parser::default();
+            let mut parser = StreamingParser::default();
             parser.parse(value)?;
             Ok(ParsedValue::Incomplete(parser))
         }
@@ -401,10 +39,10 @@ impl TryFrom<u8> for ParserState {
     }
 }
 #[derive(Debug)]
-pub struct Parser {
+pub struct StreamingParser {
     state: ParserState,
 }
-impl<'a> Parser {
+impl<'a> StreamingParser {
     pub fn parse(&mut self, value: &'a [u8]) -> Result<Option<(Value, &'a [u8])>, Error> {
         let (value, remaining) = match &mut self.state {
             ParserState::SimpleString(parser) => match parser.parse(value)? {
@@ -459,9 +97,9 @@ impl<'a> Parser {
     }
 }
 
-impl Default for Parser {
+impl Default for StreamingParser {
     fn default() -> Self {
-        Parser {
+        StreamingParser {
             state: ParserState::None,
         }
     }
@@ -555,7 +193,7 @@ struct ArrayParserNullable {
     integer_parser: IntegerParser,
     length: Option<i64>,
     items: Vec<Value>,
-    parser: Box<Parser>,
+    parser: Box<StreamingParser>,
 }
 
 impl<'a> ArrayParserNullable {
@@ -595,7 +233,7 @@ struct ArrayParserNonNullable {
     integer_parser: IntegerParser,
     length: Option<u64>,
     items: Vec<Value>,
-    parser: Box<Parser>,
+    parser: Box<StreamingParser>,
 }
 
 impl<'a> ArrayParserNonNullable {
@@ -797,6 +435,8 @@ fn expect_value(value: &[u8]) -> Result<Option<(Reference<'_>, &[u8])>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resp::value::Value;
+    use std::error;
 
     #[test]
     fn parse_null() -> Result<(), Box<dyn error::Error>> {
@@ -954,7 +594,7 @@ mod tests {
     #[test]
     fn parse_null_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = "$-1\r\n";
-        match Parser::default().parse(input.as_bytes())? {
+        match StreamingParser::default().parse(input.as_bytes())? {
             Some((Value::Null, remaining)) => {
                 assert_eq!(b"", remaining);
                 Ok(())
@@ -966,7 +606,7 @@ mod tests {
     #[test]
     fn parse_array_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = "*1\r\n$4\r\nping\r\n";
-        match Parser::default().parse(input.as_bytes())? {
+        match StreamingParser::default().parse(input.as_bytes())? {
             Some((Value::Array(array), remaining)) => {
                 assert_eq!(b"", remaining);
                 assert_eq!(array.len(), 1);
@@ -983,7 +623,7 @@ mod tests {
     #[test]
     fn parse_array2_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = "*2\r\n$4\r\necho\r\n$11\r\nhello world\r\n";
-        match Parser::default().parse(input.as_bytes())? {
+        match StreamingParser::default().parse(input.as_bytes())? {
             Some((Value::Array(array), remaining)) => {
                 assert_eq!(b"", remaining);
                 assert_eq!(array.len(), 2);
@@ -1004,7 +644,7 @@ mod tests {
     #[test]
     fn parse_push_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = ">2\r\n$4\r\necho\r\n$11\r\nhello world\r\n";
-        match Parser::default().parse(input.as_bytes())? {
+        match StreamingParser::default().parse(input.as_bytes())? {
             Some((Value::Push(array), remaining)) => {
                 assert_eq!(b"", remaining);
                 assert_eq!(array.len(), 2);
@@ -1025,7 +665,7 @@ mod tests {
     #[test]
     fn parse_array3_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = "*2\r\n$3\r\nget\r\n$3\r\nkey\r\n";
-        match Parser::default().parse(input.as_bytes())? {
+        match StreamingParser::default().parse(input.as_bytes())? {
             Some((Value::Array(array), remaining)) => {
                 assert_eq!(b"", remaining);
                 assert_eq!(array.len(), 2);
@@ -1046,7 +686,7 @@ mod tests {
     #[test]
     fn parse_array4_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = "*3\r\n$6\r\nCONFIG\r\n$3\r\nGET\r\n$4\r\nsave\r\n*3\r\n$6\r\nCONFIG\r\n$3\r\nGET\r\n$10\r\nappendonly\r\n";
-        let mut parser = Parser::default();
+        let mut parser = StreamingParser::default();
         match parser.parse(input.as_bytes())? {
             Some((Value::Array(array), remaining)) => {
                 assert_eq!(array.len(), 3);
@@ -1094,7 +734,7 @@ mod tests {
     #[test]
     fn parse_simple_string_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = "+OK\r\n";
-        match Parser::default().parse(input.as_bytes())? {
+        match StreamingParser::default().parse(input.as_bytes())? {
             Some((Value::SimpleString(s), b"")) => {
                 assert_eq!(s, "OK");
                 Ok(())
@@ -1106,7 +746,7 @@ mod tests {
     #[test]
     fn parse_simple_error_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = "-ERROR message\r\n";
-        match Parser::default().parse(input.as_bytes())? {
+        match StreamingParser::default().parse(input.as_bytes())? {
             Some((Value::SimpleError(s), b"")) => {
                 assert_eq!(s, "ERROR message");
                 Ok(())
@@ -1118,7 +758,7 @@ mod tests {
     #[test]
     fn parse_empty_bulk_string_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = "$0\r\n\r\n";
-        match Parser::default().parse(input.as_bytes())? {
+        match StreamingParser::default().parse(input.as_bytes())? {
             Some((Value::BulkString(s), b"")) => {
                 assert_eq!(s, "");
                 Ok(())
@@ -1130,7 +770,7 @@ mod tests {
     #[test]
     fn parse_simple_string2_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = "+hello world\r\n";
-        match Parser::default().parse(input.as_bytes())? {
+        match StreamingParser::default().parse(input.as_bytes())? {
             Some((Value::SimpleString(s), b"")) => {
                 assert_eq!(s, "hello world");
                 Ok(())
@@ -1142,7 +782,7 @@ mod tests {
     #[test]
     fn decoder_parse_null_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = "$-1\r\n".as_bytes();
-        let mut parser = Parser::default();
+        let mut parser = StreamingParser::default();
         match parser.parse(input) {
             Ok(Some((Value::Null, b""))) => Ok(()),
             _ => Err("Should be null".into()),
@@ -1152,7 +792,7 @@ mod tests {
     #[test]
     fn decoder_parse_null_split_stateful() -> Result<(), Box<dyn error::Error>> {
         let input = [b'$', b'-', b'1', b'\r', b'\n'];
-        let mut parser = Parser::default();
+        let mut parser = StreamingParser::default();
 
         assert!(parser.parse(&input[0..1])?.is_none());
         assert!(parser.parse(&input[1..2])?.is_none());

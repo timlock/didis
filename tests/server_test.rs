@@ -5,7 +5,6 @@ use didis::resp::Value;
 use didis::server::{BUFFER_SIZE, Server, ServerHandle};
 use didis::{dictionary, logger};
 use log::Level;
-use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::ops::AddAssign;
 use std::str::FromStr;
@@ -56,14 +55,14 @@ fn set_value() -> Result<(), Box<dyn std::error::Error>> {
         println!("Connecting to server on {}", address);
         let mut client = Client::connect(&address)?;
 
-        let get_cmd = Command::Get(Cow::Owned(String::from("Key")));
+        let get_cmd = Command::Get("Key");
         let response = client.send(get_cmd).await?;
 
         assert_eq!(Value::Null, response);
 
         let set_cmd = Command::Set {
-            key: Cow::Owned("Key".to_owned()),
-            value: Cow::Owned("Value".to_owned()),
+            key: "Key",
+            value: "Value",
             overwrite_rule: None,
             get: false,
             expire_rule: None,
@@ -71,15 +70,15 @@ fn set_value() -> Result<(), Box<dyn std::error::Error>> {
         let response = client.send(set_cmd).await?;
         assert_eq!(Value::ok(), response);
 
-        let get_cmd = Command::Get(Cow::Owned(String::from("Key")));
+        let get_cmd = Command::Get("Key");
         let response = client.send(get_cmd).await?;
         assert_eq!(Value::BulkString(String::from("Value")), response);
 
-        let get_cmd = Command::Exists(vec![Cow::Owned(String::from("Key"))]);
+        let get_cmd = Command::Exists(vec!["Key"]);
         let response = client.send(get_cmd).await?;
         assert_eq!(Value::Integer(1), response);
 
-        let get_cmd = Command::Delete(vec![Cow::Owned(String::from("Key"))]);
+        let get_cmd = Command::Delete(vec!["Key"]);
         let response = client.send(get_cmd).await?;
         assert_eq!(Value::Integer(1), response);
 
@@ -102,36 +101,36 @@ fn set_value_batch() -> Result<(), Box<dyn std::error::Error>> {
 
         let cmd_batch = vec![
             Command::Set {
-                key: Cow::Borrowed("Key1"),
-                value: Cow::Borrowed("Value1"),
+                key: "Key1",
+                value: "Value1",
                 overwrite_rule: None,
                 get: false,
                 expire_rule: None,
             },
             Command::Set {
-                key: Cow::Borrowed("Key2"),
-                value: Cow::Borrowed("Value2"),
+                key: "Key2",
+                value: "Value2",
                 overwrite_rule: None,
                 get: false,
                 expire_rule: None,
             },
-            Command::Get(Cow::Borrowed("Key1")),
-            Command::Get(Cow::Borrowed("Key2")),
+            Command::Get("Key1"),
+            Command::Get("Key2"),
             Command::Set {
-                key: Cow::Borrowed("Key1"),
-                value: Cow::Borrowed("should not be applied"),
+                key: "Key1",
+                value: "should not be applied",
                 overwrite_rule: Some(OverwriteRule::NotExists),
                 get: true,
                 expire_rule: None,
             },
             Command::Set {
-                key: Cow::Borrowed("Key2"),
-                value: Cow::Borrowed("Value2 updated"),
+                key: "Key2",
+                value: "Value2 updated",
                 overwrite_rule: None,
                 get: true,
                 expire_rule: None,
             },
-            Command::Get(Cow::Borrowed("Key2")),
+            Command::Get("Key2"),
         ];
         let response = client.send_batch(cmd_batch).await?;
         assert_eq!(7, response.len());
@@ -164,7 +163,7 @@ fn set_large_value() -> Result<(), Box<dyn std::error::Error>> {
         println!("Connecting to server on {}", address);
         let mut client = Client::connect(&address)?;
 
-        let get_cmd = Command::Get(Cow::Owned(String::from("Key")));
+        let get_cmd = Command::Get("Key");
         let response = client.send(get_cmd).await?;
 
         assert_eq!(Value::Null, response);
@@ -175,8 +174,8 @@ fn set_large_value() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let set_cmd = Command::Set {
-            key: Cow::Owned("Key".to_owned()),
-            value: Cow::Owned(large_value.clone()),
+            key: "Key",
+            value: large_value.as_str(),
             overwrite_rule: None,
             get: false,
             expire_rule: None,
@@ -184,7 +183,7 @@ fn set_large_value() -> Result<(), Box<dyn std::error::Error>> {
         let response = client.send(set_cmd).await?;
         assert_eq!(Value::ok(), response);
 
-        let get_cmd = Command::Get(Cow::Owned(String::from("Key")));
+        let get_cmd = Command::Get("Key");
         let response = client.send(get_cmd).await?;
         assert_eq!(Value::BulkString(large_value), response);
 
@@ -208,8 +207,8 @@ fn publish_message() -> Result<(), Box<dyn std::error::Error>> {
         let mut client = Client::connect(&address)?;
 
         let subscribe_cmd = Command::Subscribe(vec![
-            Cow::Owned(String::from("first")),
-            Cow::Owned(String::from("second")),
+            "first",
+            "second",
         ]);
         let response = client.send(subscribe_cmd).await?;
         assert_eq!(Value::Null, response);
@@ -237,8 +236,8 @@ fn publish_message() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         let publish_cmd = Command::Publish {
-            channel: Cow::Owned(String::from("first")),
-            message: Cow::Owned(String::from("hello first")),
+            channel: "first",
+            message: "hello first",
         };
         let response = client.send(publish_cmd).await?;
         assert_eq!(Value::Integer(1), response);
@@ -257,8 +256,8 @@ fn publish_message() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         let unsubscribe_cmd = Command::Unsubscribe(vec![
-            Cow::Owned(String::from("first")),
-            Cow::Owned(String::from("second")),
+            "first",
+            "second",
         ]);
         let response = client.send(unsubscribe_cmd).await?;
         assert_eq!(Value::Null, response);
@@ -302,30 +301,30 @@ fn increment_value() -> Result<(), Box<dyn std::error::Error>> {
         println!("Connecting to server on {}", address);
         let mut client = Client::connect(&address)?;
 
-        let get_cmd = Command::Get(Cow::Owned(String::from("Key")));
+        let get_cmd = Command::Get("Key");
         let response = client.send(get_cmd).await?;
 
         assert_eq!(Value::Null, response);
 
-        let incr_cmd = Command::Increment(Cow::Borrowed("Key"));
+        let incr_cmd = Command::Increment("Key");
         let response = client.send(incr_cmd).await?;
         assert_eq!(Value::Integer(1), response);
 
-        let decr_cmd = Command::Decrement(Cow::Borrowed("Key"));
+        let decr_cmd = Command::Decrement("Key");
         let response = client.send(decr_cmd).await?;
         assert_eq!(Value::Integer(0), response);
 
-        let incr_cmd = Command::IncrementBy(Cow::Borrowed("Key"), 5);
+        let incr_cmd = Command::IncrementBy("Key", 5);
         let response = client.send(incr_cmd).await?;
         assert_eq!(Value::Integer(5), response);
 
-        let decr_cmd = Command::DecrementBy(Cow::Borrowed("Key"), 5);
+        let decr_cmd = Command::DecrementBy("Key", 5);
         let response = client.send(decr_cmd).await?;
         assert_eq!(Value::Integer(0), response);
 
         let set_cmd = Command::Set {
-            key: Cow::Owned("faulty".to_owned()),
-            value: Cow::Owned("Value".to_owned()),
+            key: "faulty",
+            value: "Value",
             overwrite_rule: None,
             get: false,
             expire_rule: None,
@@ -333,7 +332,7 @@ fn increment_value() -> Result<(), Box<dyn std::error::Error>> {
         let response = client.send(set_cmd).await?;
         assert_eq!(Value::ok(), response);
 
-        let incr_faulty_key_cmd = Command::Increment(Cow::Borrowed("faulty"));
+        let incr_faulty_key_cmd = Command::Increment("faulty");
         let response = client.send(incr_faulty_key_cmd).await?;
         assert_eq!(
             Value::SimpleError(String::from("value is not an integer or out of range")),
@@ -358,19 +357,19 @@ fn list() -> Result<(), Box<dyn std::error::Error>> {
         println!("Connecting to server on {}", address);
         let mut client = Client::connect(&address)?;
 
-        let get_cmd = Command::Get(Cow::Owned(String::from("Key")));
+        let get_cmd = Command::Get("Key");
         let response = client.send(get_cmd).await?;
 
         assert_eq!(Value::Null, response);
 
         let lpush_cmd = Command::LeftPush(
-            Cow::Borrowed("Key"),
-            vec![Cow::Borrowed("first"), Cow::Borrowed("second")],
+            "Key",
+            vec!["first", "second"],
         );
         let response = client.send(lpush_cmd).await?;
         assert_eq!(Value::Integer(2), response);
 
-        let lrange_cmd = Command::ListRange(Cow::Borrowed("Key"), 0, -1);
+        let lrange_cmd = Command::ListRange("Key", 0, -1);
         let response = client.send(lrange_cmd).await?;
         assert_eq!(
             Value::Array(vec![
@@ -381,13 +380,13 @@ fn list() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         let rpush_cmd = Command::RightPush(
-            Cow::Borrowed("Key"),
-            vec![Cow::Borrowed("third"), Cow::Borrowed("fourth")],
+            "Key",
+            vec!["third", "fourth"],
         );
         let response = client.send(rpush_cmd).await?;
         assert_eq!(Value::Integer(4), response);
 
-        let lrange_cmd = Command::ListRange(Cow::Borrowed("Key"), 0, -1);
+        let lrange_cmd = Command::ListRange("Key", 0, -1);
         let response = client.send(lrange_cmd).await?;
         assert_eq!(
             Value::Array(vec![
@@ -399,11 +398,11 @@ fn list() -> Result<(), Box<dyn std::error::Error>> {
             response
         );
 
-        let lrange_cmd = Command::ListRange(Cow::Borrowed("Key"), 1, 0);
+        let lrange_cmd = Command::ListRange("Key", 1, 0);
         let response = client.send(lrange_cmd).await?;
         assert_eq!(Value::Array(vec![]), response);
 
-        let lrange_cmd = Command::ListRange(Cow::Borrowed("Key"), -2, -1);
+        let lrange_cmd = Command::ListRange("Key", -2, -1);
         let response = client.send(lrange_cmd).await?;
         assert_eq!(
             Value::Array(vec![
@@ -413,14 +412,14 @@ fn list() -> Result<(), Box<dyn std::error::Error>> {
             response
         );
 
-        let lrange_cmd = Command::ListRange(Cow::Borrowed("Key"), 0, 0);
+        let lrange_cmd = Command::ListRange("Key", 0, 0);
         let response = client.send(lrange_cmd).await?;
         assert_eq!(
             Value::Array(vec![Value::BulkString(String::from("second")),]),
             response
         );
 
-        let lrange_cmd = Command::ListRange(Cow::Borrowed("Key"), -4, 3);
+        let lrange_cmd = Command::ListRange("Key", -4, 3);
         let response = client.send(lrange_cmd).await?;
         assert_eq!(
             Value::Array(vec![
@@ -432,7 +431,7 @@ fn list() -> Result<(), Box<dyn std::error::Error>> {
             response
         );
 
-        let lrange_cmd = Command::ListRange(Cow::Borrowed("Key"), -100, 100);
+        let lrange_cmd = Command::ListRange("Key", -100, 100);
         let response = client.send(lrange_cmd).await?;
         assert_eq!(
             Value::Array(vec![

@@ -6,13 +6,12 @@ use crate::async_io::select::{
 };
 use crate::async_io::slice::{AsSlice, AsSliceMut, SliceMut};
 use crate::async_io::{AsyncAccept, AsyncRead, AsyncWrite};
-use crate::command::{Command, Parser};
+use crate::command::Error;
 use crate::controller::Controller;
-use crate::dictionary;
 use crate::pubsub::Message;
-use crate::resp::{ValOrRef, Value};
+use crate::resp::{Serializer, ValOrRef, Value};
+use crate::{command, dictionary, resp};
 use log::{error, info, warn};
-use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{RecvError, SendError};
 use std::sync::{Arc, Mutex};
@@ -29,8 +28,6 @@ pub const BUFFER_SIZE: usize = 4096;
 pub struct Server {
     address: SocketAddr,
     connections: Arc<Mutex<HashMap<u64, Sender<SliceMut>>>>,
-    controller: Arc<Mutex<Controller>>,
-    pub_sub_receiver: Receiver<Message>,
     stop_sender: Sender<()>,
     stop_receiver: Receiver<()>,
     is_listening_sender: Option<Sender<()>>,
@@ -41,13 +38,9 @@ impl Server {
     pub fn new(address: SocketAddr) -> Self {
         let (stop_sender, stop_receiver) = channel();
 
-        let (controller, pub_sub_receiver) = Controller::new(SystemTime::now());
-
         Self {
             address,
             connections: Default::default(),
-            controller: Arc::new(Mutex::new(controller)),
-            pub_sub_receiver,
             is_listening_sender: None,
             stop_sender,
             stop_receiver,
@@ -56,14 +49,11 @@ impl Server {
     }
 
     pub async fn run(&mut self) -> Result<(), dictionary::Error> {
+        let (mut controller, pub_sub_receiver) = Controller::new(SystemTime::now());
+
         if fs::exists("save.rdb")? {
             info!("Loading save.rdb file");
-            if let Err(err) = self
-                .controller
-                .lock()
-                .unwrap()
-                .restore_from_snapshot("save.rdb")
-            {
+            if let Err(err) = controller.restore_from_snapshot("save.rdb") {
                 error!("Failed to restore database from save.rdb {err}");
                 return Err(err);
             }
@@ -82,84 +72,69 @@ impl Server {
             warn!("Could not signal observers that server is listening: {err}");
         }
 
-        let controller = self.controller.clone();
         let connections = self.connections.clone();
         let (command_sender, command_receiver) = channel::<(u64, SliceMut)>();
         spawn(async move {
-            let mut parsers: HashMap<u64, Parser> = HashMap::new();
+            let mut buffer_out = vec![0u8; BUFFER_SIZE];
+
             'outer: loop {
-                let (sender_id, slice_mut) = match command_receiver.recv().await {
+                let (sender_id, mut slice_mut) = match command_receiver.recv().await {
                     Ok(r) => r,
                     Err(_) => continue,
                 };
 
-                let parser = parsers.entry(sender_id).or_default();
-                let commands = parser.parse_all(&slice_mut);
-                let mut responses = Vec::new();
-                for command in commands {
+                let mut remaining = slice_mut.as_ref();
+                let mut serializer = Serializer::new(&mut buffer_out);
+                let mut n = 0;
+
+                loop {
                     let start = Instant::now();
-                    let response = match command {
-                        Ok(command) => {
+
+                    let response = match command::parse_command(remaining) {
+                        Ok((command, position)) => {
                             info!("Received command: {}", command);
 
-                            if let Some(response) = controller
-                                .lock()
-                                .unwrap()
-                                .handle_command(sender_id, command)
-                            {
-                                info!("Sending response {response}",);
+                            if let Some(response) = controller.handle_command(sender_id, command) {
+                                info!("Generated response {response}",);
+                                remaining = &remaining[position..];
 
-                                Some(response.to_value())
+                                Some(response)
                             } else {
                                 None
                             }
                         }
+                        Err(Error::Resp(resp::Error::Truncated)) => {
+                            // TODO save unfinished command
+                            break;
+                        }
                         Err(err) => {
                             warn!("Received faulty command: {:?}", err);
-                            Some(Value::SimpleError(err.to_string()))
+                            Some(ValOrRef::Val(Value::SimpleError(err.to_string())))
                         }
                     };
 
                     info!("Handling command took {:?}", start.elapsed());
 
                     if let Some(response) = response {
-                        responses.push(response);
+                        // TODO split large responses
+                        n += serializer.write(response.as_ref()).unwrap();
                     }
                 }
 
-                // TODO simplify and use buffer pool
                 if let Some(s) = connections.lock().unwrap().get(&sender_id) {
-                    let mut buffer = slice_mut.into_inner();
-                    let mut n = 0;
-                    for response in responses {
-                        let mut bytes = response.to_bytes();
-                        if bytes.len() + n > buffer.len() {
-                            match s.send(buffer.slice_mut(..)) {
-                                Ok(()) => {}
-                                Err(SendError(slice_mut)) => {
-                                    connections.lock().unwrap().remove(&sender_id);
-                                    controller.lock().unwrap().remove_client(&sender_id);
-                                    warn!("Tried to send response to closed connection");
-                                    continue 'outer;
-                                }
-                            };
-                            buffer = vec![0; BUFFER_SIZE];
-                            n = 0;
-                        }
-                        let mut section = &mut buffer[n..];
-                        n += section.write(bytes.as_slice()).unwrap();
-                    }
+                    (buffer_out, slice_mut) =
+                        (slice_mut.into_inner(), buffer_out.slice_mut(..n as usize));
 
-                    match s.send(buffer.slice_mut(..n)) {
+                    match s.send(slice_mut) {
                         Ok(()) => {}
                         Err(SendError(slice_mut)) => {
                             connections.lock().unwrap().remove(&sender_id);
-                            controller.lock().unwrap().remove_client(&sender_id);
+                            controller.remove_client(&sender_id);
                             warn!("Tried to send response to closed connection");
                             continue 'outer;
                         }
                     };
-                }else {
+                } else {
                     warn!("Tried to send response to closed connection");
                 }
             }
@@ -169,7 +144,7 @@ impl Server {
             match select_triple(
                 listener.async_accept(),
                 self.stop_receiver.recv(),
-                self.pub_sub_receiver.recv(),
+                pub_sub_receiver.recv(),
             )
             .await
             {
@@ -217,10 +192,11 @@ impl Server {
                 }
             };
 
-            let result = self.controller.lock().unwrap().do_jobs();
-            if let Err(err) = result {
-                warn!("Job failed {err}");
-            }
+            // TODO should this be part of the controller?
+            // let result = self.controller.lock().unwrap().do_jobs();
+            // if let Err(err) = result {
+            //     warn!("Job failed {err}");
+            // }
         }
 
         info!("Server stopped");
@@ -300,9 +276,15 @@ impl Connection {
                     self.command_sender
                         .send((self.client_id, buffer.slice_mut(..received)))
                         .unwrap();
+
+                    // TODO may block forever when sent message was incomplete
                     buffer = self.receiver.recv().await.unwrap();
 
-                    info!("Writing {} bytes to client {}", buffer.len(), self.client_id);
+                    info!(
+                        "Writing {} bytes to client {}",
+                        buffer.len(),
+                        self.client_id
+                    );
 
                     let (result, buffer) = self.buf_writer.async_write_all(buffer.slice(..)).await;
                     result?;

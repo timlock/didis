@@ -1,8 +1,6 @@
 use crate::dictionary::Timestamp;
 use crate::resp;
-use crate::resp::{ParsedValue, Reference, ValOrRef, Value, parse};
-use std::borrow::Cow;
-use std::collections::VecDeque;
+use crate::resp::{ArrayParser, Linter, Reference, ValOrRef, Value, ValueType};
 use std::fmt::{self, Debug, Display, Formatter};
 use std::num::ParseIntError;
 use std::str::Utf8Error;
@@ -80,38 +78,38 @@ impl From<Utf8Error> for Error {
 
 #[derive(Debug, PartialEq, PartialOrd)]
 pub enum Command<'a> {
-    Ping(Option<Cow<'a, str>>),
-    Echo(Cow<'a, str>),
-    Get(Cow<'a, str>),
+    Ping(Option<&'a str>),
+    Echo(&'a str),
+    Get(&'a str),
     Set {
-        key: Cow<'a, str>,
-        value: Cow<'a, str>,
+        key: &'a str,
+        value: &'a str,
         overwrite_rule: Option<OverwriteRule>,
         get: bool,
         expire_rule: Option<SetValueExpireRule>,
     },
-    ConfigGet(Vec<Cow<'a, str>>),
+    ConfigGet(Vec<&'a str>),
     Client,
-    Exists(Vec<Cow<'a, str>>),
-    Delete(Vec<Cow<'a, str>>),
-    Increment(Cow<'a, str>),
-    IncrementBy(Cow<'a, str>, i64),
-    Decrement(Cow<'a, str>),
-    DecrementBy(Cow<'a, str>, i64),
-    LeftPush(Cow<'a, str>, Vec<Cow<'a, str>>),
-    RightPush(Cow<'a, str>, Vec<Cow<'a, str>>),
-    ListRange(Cow<'a, str>, i64, i64),
-    Subscribe(Vec<Cow<'a, str>>),
-    Unsubscribe(Vec<Cow<'a, str>>),
+    Exists(Vec<&'a str>),
+    Delete(Vec<&'a str>),
+    Increment(&'a str),
+    IncrementBy(&'a str, i64),
+    Decrement(&'a str),
+    DecrementBy(&'a str, i64),
+    LeftPush(&'a str, Vec<&'a str>),
+    RightPush(&'a str, Vec<&'a str>),
+    ListRange(&'a str, i64, i64),
+    Subscribe(Vec<&'a str>),
+    Unsubscribe(Vec<&'a str>),
     Publish {
-        channel: Cow<'a, str>,
-        message: Cow<'a, str>,
+        channel: &'a str,
+        message: &'a str,
     },
     Save,
     BackgroundSave(bool),
     LastSave,
     Expire {
-        key: Cow<'a, str>,
+        key: &'a str,
         seconds: u64,
         expire_rule: Option<ExpireRule>,
     },
@@ -123,17 +121,17 @@ impl<'a> Command<'a> {
             Command::Ping(message) => {
                 let mut command_parts = vec![Value::bulk_string("PING")];
                 if let Some(message) = message {
-                    command_parts.push(Value::BulkString(message.into_owned()));
+                    command_parts.push(Value::BulkString(message.to_owned()));
                 }
                 Value::Array(command_parts)
             }
             Command::Echo(message) => Value::Array(vec![
                 Value::bulk_string("ECHO"),
-                Value::BulkString(message.into_owned()),
+                Value::BulkString(message.to_owned()),
             ]),
             Command::Get(key) => Value::Array(vec![
                 Value::bulk_string("GET"),
-                Value::BulkString(key.into_owned()),
+                Value::BulkString(key.to_owned()),
             ]),
             Command::Set {
                 key,
@@ -144,8 +142,8 @@ impl<'a> Command<'a> {
             } => {
                 let mut command_parts = vec![
                     Value::bulk_string("SET"),
-                    Value::BulkString(key.into_owned()),
-                    Value::BulkString(value.into_owned()),
+                    Value::BulkString(key.to_owned()),
+                    Value::BulkString(value.to_owned()),
                 ];
                 if let Some(overwrite_rule) = overwrite_rule {
                     command_parts.push(Value::from(overwrite_rule));
@@ -163,7 +161,7 @@ impl<'a> Command<'a> {
                 let mut command_parts =
                     vec![Value::bulk_string("CONFIG"), Value::bulk_string("GET")];
                 for config_param in config_params {
-                    command_parts.push(Value::BulkString(config_param.into_owned()));
+                    command_parts.push(Value::BulkString(config_param.to_owned()));
                 }
                 Value::Array(command_parts)
             }
@@ -171,7 +169,7 @@ impl<'a> Command<'a> {
             Command::Exists(keys) => {
                 let mut command_parts = vec![Value::bulk_string("EXISTS")];
                 for key in keys {
-                    command_parts.push(Value::BulkString(key.into_owned()));
+                    command_parts.push(Value::BulkString(key.to_owned()));
                 }
 
                 Value::Array(command_parts)
@@ -179,42 +177,42 @@ impl<'a> Command<'a> {
             Command::Delete(keys) => {
                 let mut command_parts = vec![Value::bulk_string("DELETE")];
                 for key in keys {
-                    command_parts.push(Value::BulkString(key.into_owned()));
+                    command_parts.push(Value::BulkString(key.to_owned()));
                 }
 
                 Value::Array(command_parts)
             }
             Command::Increment(key) => Value::Array(vec![
                 Value::bulk_string("INCR"),
-                Value::BulkString(key.into_owned()),
+                Value::BulkString(key.to_owned()),
             ]),
             Command::IncrementBy(key, by) => Value::Array(vec![
                 Value::bulk_string("INCRBY"),
-                Value::BulkString(key.into_owned()),
+                Value::BulkString(key.to_owned()),
                 Value::BulkString(by.to_string()),
             ]),
             Command::Decrement(key) => Value::Array(vec![
                 Value::bulk_string("DECR"),
-                Value::BulkString(key.into_owned()),
+                Value::BulkString(key.to_owned()),
             ]),
             Command::DecrementBy(key, by) => Value::Array(vec![
                 Value::bulk_string("DECRBY"),
-                Value::BulkString(key.into_owned()),
+                Value::BulkString(key.to_owned()),
                 Value::BulkString(by.to_string()),
             ]),
             Command::ListRange(key, start, end) => Value::Array(vec![
                 Value::bulk_string("LRANGE"),
-                Value::BulkString(key.into_owned()),
+                Value::BulkString(key.to_owned()),
                 Value::BulkString(start.to_string()),
                 Value::BulkString(end.to_string()),
             ]),
             Command::LeftPush(key, items) => {
                 let mut command_parts = vec![
                     Value::bulk_string("LPUSH"),
-                    Value::BulkString(key.into_owned()),
+                    Value::BulkString(key.to_owned()),
                 ];
                 for item in items {
-                    command_parts.push(Value::BulkString(item.into_owned()));
+                    command_parts.push(Value::BulkString(item.to_owned()));
                 }
 
                 Value::Array(command_parts)
@@ -222,10 +220,10 @@ impl<'a> Command<'a> {
             Command::RightPush(key, items) => {
                 let mut command_parts = vec![
                     Value::bulk_string("RPUSH"),
-                    Value::BulkString(key.into_owned()),
+                    Value::BulkString(key.to_owned()),
                 ];
                 for item in items {
-                    command_parts.push(Value::BulkString(item.into_owned()));
+                    command_parts.push(Value::BulkString(item.to_owned()));
                 }
 
                 Value::Array(command_parts)
@@ -233,7 +231,7 @@ impl<'a> Command<'a> {
             Command::Subscribe(channels) => {
                 let mut command_parts = vec![Value::bulk_string("SUBSCRIBE")];
                 for channel in channels {
-                    command_parts.push(Value::BulkString(channel.into_owned()));
+                    command_parts.push(Value::BulkString(channel.to_owned()));
                 }
 
                 Value::Array(command_parts)
@@ -241,15 +239,15 @@ impl<'a> Command<'a> {
             Command::Unsubscribe(channels) => {
                 let mut command_parts = vec![Value::bulk_string("UNSUBSCRIBE")];
                 for channel in channels {
-                    command_parts.push(Value::BulkString(channel.into_owned()));
+                    command_parts.push(Value::BulkString(channel.to_owned()));
                 }
 
                 Value::Array(command_parts)
             }
             Command::Publish { channel, message } => Value::Array(vec![
                 Value::bulk_string("PUBLISH"),
-                Value::BulkString(channel.into_owned()),
-                Value::BulkString(message.into_owned()),
+                Value::BulkString(channel.to_owned()),
+                Value::BulkString(message.to_owned()),
             ]),
             Command::Save => Value::Array(vec![Value::bulk_string("SAVE")]),
             Command::BackgroundSave(scheduled) => {
@@ -267,7 +265,7 @@ impl<'a> Command<'a> {
             } => {
                 let mut command_parts = vec![
                     Value::bulk_string("EXPIRE"),
-                    Value::BulkString(key.into_owned()),
+                    Value::BulkString(key.to_owned()),
                     Value::BulkString(seconds.to_string()),
                 ];
 
@@ -394,56 +392,6 @@ impl<'a> From<Command<'a>> for Value {
 impl<'a> From<Command<'a>> for Vec<u8> {
     fn from(value: Command) -> Self {
         value.to_bytes()
-    }
-}
-
-impl<'a> TryFrom<ValOrRef<'a>> for Command<'a> {
-    type Error = Error;
-
-    fn try_from(value: ValOrRef<'a>) -> Result<Self, Self::Error> {
-        let mut iter: VecDeque<ValOrRef> = match value {
-            ValOrRef::Val(Value::Array(values)) => {
-                values.into_iter().map(ValOrRef::Val).collect()
-            }
-            ValOrRef::Ref(Reference::Array(references)) => {
-                references.into_iter().map(ValOrRef::Ref).collect()
-            }
-            other => return Err(Error::ExpectedArray(other.to_value())),
-        };
-
-        let name = expect_string(&mut iter)?.to_ascii_uppercase();
-
-        let command = match name.as_ref() {
-            "PING" => parse_ping(&mut iter)?,
-            "ECHO" => parse_echo(&mut iter)?,
-            "GET" => parse_get(&mut iter)?,
-            "SET" => parse_set(&mut iter)?,
-            "EXPIRE" => parse_expire(&mut iter)?,
-            "CONFIG" => parse_config_get(&mut iter)?,
-            "CLIENT" => Command::Client,
-            "EXISTS" => parse_exists(&mut iter)?,
-            "DELETE" => parse_delete(&mut iter)?,
-            "INCR" => parse_increment(&mut iter)?,
-            "INCRBY" => parse_increment_by(&mut iter)?,
-            "DECR" => parse_decrement(&mut iter)?,
-            "DECRBY" => parse_decrement_by(&mut iter)?,
-            "LRANGE" => parse_list_range(&mut iter)?,
-            "LPUSH" => parse_left_push(&mut iter)?,
-            "RPUSH" => parse_right_push(&mut iter)?,
-            "SUBSCRIBE" => parse_subscribe(&mut iter)?,
-            "UNSUBSCRIBE" => parse_unsubscribe(&mut iter)?,
-            "PUBLISH" => parse_publish(&mut iter)?,
-            "SAVE" => Command::Save,
-            "BGSAVE" => parse_background_save(&mut iter)?,
-            "LASTSAVE" => Command::LastSave,
-            _ => return Err(Error::UnknownCommand(name)),
-        };
-        if !iter.is_empty() {
-            let remaining_args = iter.into_iter().map(ValOrRef::to_value).collect();
-            return Err(Error::UnknownArguments(remaining_args));
-        }
-
-        Ok(command)
     }
 }
 
@@ -631,259 +579,185 @@ impl From<OverwriteRule> for Value {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Parser {
-    resp_parser: Option<resp::Parser>,
-}
+pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
+    let mut linter = Linter::new(buf);
+    linter.read_byte(ValueType::Array.to_byte())?;
+    let remaining = linter.read_length()?;
+    linter.read_delimiter()?;
+    let mut parser = ArrayParser::new(linter, remaining);
 
-impl<'a> Parser {
-    pub fn parse_all(&mut self, buf: &'a [u8]) -> Vec<Result<Command<'a>, Error>> {
-        let mut buffer = buf;
-        let mut commands = Vec::new();
+    let name = parser.read_bulk_string()?;
+    let command = match name {
+        "PING" => Command::Ping(parser.try_bulk_string()?),
+        "ECHO" => Command::Echo(parser.read_bulk_string()?),
+        "GET" => Command::Get(parser.read_bulk_string()?),
+        "SET" => {
+            let key = parser.read_bulk_string()?;
+            let value = parser.read_bulk_string()?;
 
-        while !buffer.is_empty() {
-            let parse_result: Result<Option<(ValOrRef, &[u8])>, Error> = match &mut self.resp_parser
-            {
-                Some(parser) => parser
-                    .parse(buffer)
-                    .map(|o| o.map(|(value, remaining)| (ValOrRef::Val(value), remaining)))
-                    .map_err(|err| err.into()),
-                None => match parse(buffer) {
-                    Ok(ParsedValue::Complete(reference, remaining)) => {
-                        Ok(Some((ValOrRef::Ref(reference), remaining)))
-                    }
-                    Ok(ParsedValue::Incomplete(parser)) => {
-                        self.resp_parser = Some(parser);
-                        Ok(None)
-                    }
-                    Err(err) => Err(err.into()),
-                },
+            let mut overwrite_rule = None;
+            let mut get = false;
+            let mut expire_rule = None;
+
+            while let Some(next) = parser.try_bulk_string()? {
+                if let Ok(r) = OverwriteRule::try_from(next) {
+                    overwrite_rule = Some(r);
+                } else if next == "GET" {
+                    get = true;
+                } else if let Ok(p) = SetValueExpireRule::try_from(next) {
+                    expire_rule = Some(p);
+                } else {
+                    return Err(Error::UnknownArguments(vec![Value::BulkString(
+                        next.to_owned(),
+                    )]));
+                }
+            }
+
+            Command::Set {
+                key,
+                value,
+                overwrite_rule,
+                get,
+                expire_rule,
+            }
+        }
+        "EXPIRE" => {
+            let key = parser.read_bulk_string()?;
+            let seconds = parser.read_bulk_string()?.parse()?;
+
+            let mut expire_rule = match parser.try_bulk_string()? {
+                Some(expire_rule) => Some(ExpireRule::try_from(expire_rule)?),
+                None => None,
             };
 
-            match parse_result {
-                Ok(Some((val_or_ref, remaining))) => {
-                    let command = Command::try_from(val_or_ref);
-                    commands.push(command);
-                    buffer = remaining;
+            Command::Expire {
+                key,
+                seconds,
+                expire_rule,
+            }
+        }
+        "CONFIG" => {
+            let mut params = Vec::with_capacity(parser.remaining());
+
+            params.push(parser.read_bulk_string()?);
+
+            while let Some(next) = parser.try_bulk_string()? {
+                params.push(next);
+            }
+
+            Command::ConfigGet(params)
+        }
+        "CLIENT" => Command::Client,
+        "EXISTS" => {
+            let mut keys = Vec::with_capacity(parser.remaining());
+
+            keys.push(parser.read_bulk_string()?);
+
+            while let Some(next) = parser.try_bulk_string()? {
+                keys.push(next);
+            }
+
+            Command::Exists(keys)
+        }
+        "DELETE" => {
+            let mut keys = Vec::with_capacity(parser.remaining());
+
+            keys.push(parser.read_bulk_string()?);
+
+            while let Some(next) = parser.try_bulk_string()? {
+                keys.push(next);
+            }
+
+            Command::Delete(keys)
+        }
+        "INCR" => Command::Increment(parser.read_bulk_string()?),
+        "INCRBY" => {
+            let key = parser.read_bulk_string()?;
+            let by = parser.read_bulk_string()?.parse()?;
+            Command::IncrementBy(key, by)
+        }
+        "DECR" => Command::Decrement(parser.read_bulk_string()?),
+        "DECRBY" => {
+            let key = parser.read_bulk_string()?;
+            let by = parser.read_bulk_string()?.parse()?;
+            Command::DecrementBy(key, by)
+        }
+        "LRANGE" => {
+            let key = parser.read_bulk_string()?;
+            let start = parser.read_bulk_string()?.parse()?;
+            let end = parser.read_bulk_string()?.parse()?;
+            Command::ListRange(key, start, end)
+        }
+        "LPUSH" => {
+            let key = parser.read_bulk_string()?;
+            let mut values = Vec::with_capacity(parser.remaining());
+
+            values.push(parser.read_bulk_string()?);
+
+            while let Some(next) = parser.try_bulk_string()? {
+                values.push(next);
+            }
+            Command::LeftPush(key, values)
+        }
+        "RPUSH" => {
+            let key = parser.read_bulk_string()?;
+            let mut values = Vec::with_capacity(parser.remaining());
+
+            values.push(parser.read_bulk_string()?);
+
+            while let Some(next) = parser.try_bulk_string()? {
+                values.push(next);
+            }
+            Command::RightPush(key, values)
+        }
+        "SUBSCRIBE" => {
+            let mut values = Vec::with_capacity(parser.remaining());
+
+            values.push(parser.read_bulk_string()?);
+
+            while let Some(next) = parser.try_bulk_string()? {
+                values.push(next);
+            }
+            Command::Subscribe(values)
+        }
+        "UNSUBSCRIBE" => {
+            let mut values = Vec::with_capacity(parser.remaining());
+
+            values.push(parser.read_bulk_string()?);
+
+            while let Some(next) = parser.try_bulk_string()? {
+                values.push(next);
+            }
+            Command::Subscribe(values)
+        }
+        "PUBLISH" => {
+            let channel = parser.read_bulk_string()?;
+            let message = parser.read_bulk_string()?;
+            Command::Publish { channel, message }
+        }
+        "SAVE" => Command::Save,
+        "BGSAVE" => {
+            let is_scheduled = match parser.try_simple_string()? {
+                Some("SCHEDULE") => true,
+                Some(other) => {
+                    return Err(Error::UnknownArguments(vec![Value::BulkString(
+                        other.to_owned(),
+                    )]));
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    commands.push(Err(err));
-                }
+                None => false,
             };
+
+            Command::BackgroundSave(is_scheduled)
         }
-
-        commands
-    }
-}
-
-fn expect_string<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Cow<'a, str>, Error> {
-    match try_string(queue)? {
-        Some(string) => Ok(string),
-        None => Err(Error::UnexpectedEnd),
-    }
-}
-
-fn try_string<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Option<Cow<'a, str>>, Error> {
-    match queue.pop_front() {
-        Some(ValOrRef::Ref(Reference::BulkString(string))) => Ok(Some(Cow::Borrowed(string))),
-        Some(ValOrRef::Val(Value::BulkString(string))) => Ok(Some(Cow::Owned(string))),
-        Some(other) => Err(Error::UnexpectedResp(other.to_value())),
-        None => Ok(None),
-    }
-}
-
-fn parse_ping<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    match try_string(queue)? {
-        Some(string) => Ok(Command::Ping(Some(string))),
-        None => Ok(Command::Ping(None)),
-    }
-}
-
-fn parse_echo<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let string = expect_string(queue)?;
-    Ok(Command::Echo(string))
-}
-
-fn parse_get<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let string = expect_string(queue)?;
-    Ok(Command::Get(string))
-}
-
-fn parse_set<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let key = expect_string(queue)?;
-    let value = expect_string(queue)?;
-
-    let mut overwrite_rule = None;
-    let mut get = false;
-    let mut expire_rule = None;
-    while let Some(string) = try_string(queue)? {
-        if let Ok(r) = OverwriteRule::try_from(string.as_ref()) {
-            overwrite_rule = Some(r);
-        } else if string == "GET" {
-            get = true;
-        } else if let Ok(p) = SetValueExpireRule::try_from(string.as_ref()) {
-            expire_rule = Some(p);
-        } else {
-            return Err(Error::UnknownArguments(vec![Value::BulkString(
-                string.into_owned(),
-            )]));
-        }
-    }
-
-    Ok(Command::Set {
-        key,
-        value,
-        overwrite_rule,
-        get,
-        expire_rule,
-    })
-}
-
-fn parse_expire<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let key = expect_string(queue)?;
-    let seconds = expect_string(queue)?.parse()?;
-
-    let mut expire_rule = None;
-    if let Some(string) = try_string(queue)? {
-        if let Ok(p) = ExpireRule::try_from(string.as_ref()) {
-            expire_rule = Some(p);
-        } else {
-            return Err(Error::UnknownArguments(vec![Value::BulkString(
-                string.into_owned(),
-            )]));
-        }
-    }
-
-    Ok(Command::Expire {
-        key,
-        seconds,
-        expire_rule,
-    })
-}
-
-fn parse_config_get<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let config_param = expect_string(queue)?;
-    let mut config_params = vec![config_param];
-    while let Some(config_param) = try_string(queue)? {
-        config_params.push(config_param);
-    }
-
-    Ok(Command::ConfigGet(config_params))
-}
-
-fn parse_exists<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let key = expect_string(queue)?;
-    let mut keys = vec![key];
-    while let Some(key) = try_string(queue)? {
-        keys.push(key);
-    }
-
-    Ok(Command::Exists(keys))
-}
-
-fn parse_delete<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let key = expect_string(queue)?;
-    let mut keys = vec![key];
-    while let Some(key) = try_string(queue)? {
-        keys.push(key);
-    }
-
-    Ok(Command::Delete(keys))
-}
-
-fn parse_increment<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let key = expect_string(queue)?;
-    Ok(Command::Increment(key))
-}
-
-fn parse_increment_by<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let key = expect_string(queue)?;
-    let by = expect_string(queue)?.parse()?;
-    Ok(Command::IncrementBy(key, by))
-}
-
-fn parse_decrement<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let key = expect_string(queue)?;
-    Ok(Command::Decrement(key))
-}
-
-fn parse_decrement_by<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let key = expect_string(queue)?;
-    let by = expect_string(queue)?.parse()?;
-    Ok(Command::DecrementBy(key, by))
-}
-
-fn parse_list_range<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let key = expect_string(queue)?;
-    let start = expect_string(queue)?.parse()?;
-    let end = expect_string(queue)?.parse()?;
-
-    Ok(Command::ListRange(key, start, end))
-}
-
-fn parse_left_push<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let key = expect_string(queue)?;
-    let mut items = vec![];
-    while let Some(channel) = try_string(queue)? {
-        items.push(channel);
-    }
-
-    Ok(Command::LeftPush(key, items))
-}
-
-fn parse_right_push<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let key = expect_string(queue)?;
-    let mut items = vec![];
-    while let Some(channel) = try_string(queue)? {
-        items.push(channel);
-    }
-
-    Ok(Command::RightPush(key, items))
-}
-
-fn parse_subscribe<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let channel = expect_string(queue)?;
-    let mut channels = vec![channel];
-    while let Some(channel) = try_string(queue)? {
-        channels.push(channel);
-    }
-
-    Ok(Command::Subscribe(channels))
-}
-
-fn parse_unsubscribe<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let channel = expect_string(queue)?;
-    let mut channels = vec![channel];
-    while let Some(channel) = try_string(queue)? {
-        channels.push(channel);
-    }
-
-    Ok(Command::Unsubscribe(channels))
-}
-
-fn parse_publish<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let channel = expect_string(queue)?;
-    let message = expect_string(queue)?;
-
-    Ok(Command::Publish { channel, message })
-}
-
-fn parse_background_save<'a>(queue: &mut VecDeque<ValOrRef<'a>>) -> Result<Command<'a>, Error> {
-    let scheduled = try_string(queue)?;
-    let scheduled = if let Some(scheduled) = scheduled {
-        if scheduled.to_ascii_uppercase() != "SCHEDULED" {
-            return Err(Error::UnknownArguments(vec![Value::BulkString(
-                scheduled.into_owned(),
-            )]));
-        }
-
-        true
-    } else {
-        false
+        "LASTSAVE" => Command::LastSave,
+        _ => return Err(Error::UnknownCommand(name.to_owned())),
     };
 
-    Ok(Command::BackgroundSave(scheduled))
+    if parser.remaining() > 0 {
+        return Err(Error::UnexpectedEnd);
+    }
+
+    Ok((command, parser.position()))
 }
 
 mod tests {
@@ -892,8 +766,8 @@ mod tests {
     #[test]
     fn parse_ping() -> Result<(), Box<dyn error::Error>> {
         let name = "PING".to_owned();
-        let resp = ValOrRef::Val(Value::Array(vec![Value::BulkString(name)]));
-        let command = Command::try_from(resp)?;
+        let resp = ValOrRef::Val(Value::Array(vec![Value::BulkString(name)])).to_bytes();
+        let (command, _) = parse_command(&resp)?;
         assert_eq!(Command::Ping(None), command);
         Ok(())
     }
@@ -905,9 +779,10 @@ mod tests {
         let resp = Value::Array(vec![
             Value::BulkString(name),
             Value::BulkString(arg.clone()),
-        ]);
-        let command = Command::try_from(ValOrRef::Val(resp))?;
-        assert_eq!(Command::Echo(Cow::Owned(arg)), command);
+        ])
+        .to_bytes();
+        let (command, _) = parse_command(&resp)?;
+        assert_eq!(Command::Echo(&arg), command);
         Ok(())
     }
 
@@ -920,12 +795,12 @@ mod tests {
             Value::BulkString("XX".to_owned()),
             Value::BulkString("GET".to_owned()),
             Value::BulkString("EX 10".to_owned()),
-        ]);
-        let command = Command::try_from(ValOrRef::Val(resp))?;
+        ]).to_bytes();
+        let (command,_) = parse_command(&resp)?;
         assert_eq!(
             Command::Set {
-                key: Cow::Owned("key".to_owned()),
-                value: Cow::Owned("value".to_owned()),
+                key: "key",
+                value: "value",
                 overwrite_rule: Some(OverwriteRule::Exists),
                 get: true,
                 expire_rule: Some(SetValueExpireRule::ExpiresInSecs(10)),
@@ -944,12 +819,12 @@ mod tests {
             Reference::BulkString("XX"),
             Reference::BulkString("GET"),
             Reference::BulkString("EX 10"),
-        ]);
-        let command = Command::try_from(ValOrRef::Ref(resp))?;
+        ]).to_bytes();
+        let (command, _) = parse_command(&resp)?;
         assert_eq!(
             Command::Set {
-                key: Cow::Borrowed("key"),
-                value: Cow::Borrowed("value"),
+                key: "key",
+                value: "value",
                 overwrite_rule: Some(OverwriteRule::Exists),
                 get: true,
                 expire_rule: Some(SetValueExpireRule::ExpiresInSecs(10)),
@@ -965,12 +840,12 @@ mod tests {
             Value::BulkString("SET".to_owned()),
             Value::BulkString("key".to_owned()),
             Value::BulkString("value".to_owned()),
-        ]);
-        let command = Command::try_from(ValOrRef::Val(resp))?;
+        ]).to_bytes();
+        let (command, _) = parse_command(&resp)?;
         assert_eq!(
             Command::Set {
-                key: Cow::Owned("key".to_owned()),
-                value: Cow::Owned("value".to_owned()),
+                key: "key",
+                value: "value",
                 overwrite_rule: None,
                 get: false,
                 expire_rule: None,

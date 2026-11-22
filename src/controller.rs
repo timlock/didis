@@ -6,7 +6,6 @@ use crate::resp::{Reference, ValOrRef, Value};
 use crate::storage::rdb::{RDB, ValueType};
 use libc::{c_int, pid_t};
 use log::{error, info};
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::SystemTime;
 use std::{fs, io, process};
@@ -36,8 +35,8 @@ impl Controller {
     pub fn handle_command(&mut self, client_id: u64, command: Command) -> Option<ValOrRef<'_>> {
         let result: ValOrRef = match command {
             Command::Ping(None) => Reference::SimpleString("PONG").into(),
-            Command::Ping(Some(text)) => Value::BulkString(text.into_owned()).into(),
-            Command::Echo(s) => Value::BulkString(s.into_owned()).into(),
+            Command::Ping(Some(text)) => Value::BulkString(text.to_owned()).into(),
+            Command::Echo(s) => Value::BulkString(s.to_owned()).into(),
             Command::Get(key) => match self.dictionary.get(&key) {
                 Ok(Some(value)) => Reference::BulkString(value).into(),
                 Ok(None) => Value::Null.into(),
@@ -52,7 +51,7 @@ impl Controller {
             } => {
                 match self.dictionary.set(
                     key.as_ref(),
-                    value.into_owned(),
+                    value.to_owned(),
                     overwrite_rule,
                     get,
                     expire_rule,
@@ -65,7 +64,7 @@ impl Controller {
                 }
             }
             Command::ConfigGet(key) => {
-                // minimal implementation to allow benchmarking with redis-cli
+                // minimal implementation to allow benchmarking with redis-benchmark
                 if key[0] == "appendonly" {
                     Reference::Array(vec![
                         Reference::BulkString("appendonly"),
@@ -80,7 +79,7 @@ impl Controller {
                     .into()
                 }
             }
-            Command::Client => Value::ok().into(), // minimal implementation to allow benchmarking with redis-cli
+            Command::Client => Value::ok().into(), // minimal implementation to allow benchmarking with redis-benchmark
             Command::Exists(keys) => {
                 let mut count = 0;
                 for key in keys {
@@ -130,18 +129,23 @@ impl Controller {
                     Err(err) => ValOrRef::Val(Value::SimpleError(err.to_string())),
                 }
             }
-            Command::LeftPush(key, items) => match self.dictionary.left_push(key.as_ref(), items) {
+            Command::LeftPush(key, items) => match self
+                .dictionary
+                .left_push(key.as_ref(), items.into_iter().map(str::to_owned).collect())
+            {
                 Ok(len) => ValOrRef::Val(Value::Integer(len)),
                 Err(err) => ValOrRef::Val(Value::SimpleError(err.to_string())),
             },
-            Command::RightPush(key, items) => match self.dictionary.right_push(key.as_ref(), items)
+            Command::RightPush(key, items) => match self
+                .dictionary
+                .right_push(key.as_ref(), items.into_iter().map(str::to_owned).collect())
             {
                 Ok(len) => ValOrRef::Val(Value::Integer(len)),
                 Err(err) => ValOrRef::Val(Value::SimpleError(err.to_string())),
             },
             Command::Subscribe(channels) => {
                 for channel in channels {
-                    let channel = channel.into_owned();
+                    let channel = channel.to_owned();
                     let subscribed_channels =
                         self.channel_store.subscribe(client_id, channel.clone());
 
@@ -166,7 +170,7 @@ impl Controller {
 
                     let message = Message::unsubscribe(
                         subscribers,
-                        channel.into_owned(),
+                        channel.to_owned(),
                         subscribed_channels as i64,
                     );
 
@@ -181,8 +185,7 @@ impl Controller {
                     self.channel_store.subscribers(channel.as_ref()).collect();
                 let subscribers_len = subscribers.len() as i64;
 
-                let message =
-                    Message::publish(subscribers, channel.into_owned(), message.into_owned());
+                let message = Message::publish(subscribers, channel.to_owned(), message.to_owned());
                 self.messages_sender
                     .send(message)
                     .expect("Pub Sub queue should be alive as long as the server");
@@ -229,8 +232,7 @@ impl Controller {
                             .set(key.as_str(), string, None, false, None)?;
                     }
                     ValueType::List(list) => {
-                        self.dictionary
-                            .left_push(key.as_str(), list.into_iter().map(Cow::Owned).collect())?;
+                        self.dictionary.left_push(key.as_str(), list)?;
                     }
                     ValueType::Set(_) => {
                         todo!()

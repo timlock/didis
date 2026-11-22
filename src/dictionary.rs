@@ -1,7 +1,6 @@
 use crate::command::{ExpireRule, OverwriteRule, SetValueExpireRule};
 use crate::storage::rdb;
 use crate::storage::rdb::RDB;
-use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::VecDeque;
 use std::fmt::{Display, Formatter};
@@ -48,15 +47,23 @@ impl Dictionary {
     }
 
     pub fn increment(&mut self, key: &str, by: i64) -> Result<i64, Error> {
-        let value = self.get_string_or_insert_mut(key, "0")?;
+        let string = self.get_string_or_insert_mut(key, "0")?;
 
-        increment(value, by)
+        let mut integer_value: i64 = string.parse().map_err(|_| Error::NoInteger)?;
+        integer_value = integer_value.checked_add(by).ok_or(Error::NoInteger)?;
+        *string = integer_value.to_string();
+
+        Ok(integer_value)
     }
 
     pub fn decrement(&mut self, key: &str, by: i64) -> Result<i64, Error> {
-        let entry = self.get_string_or_insert_mut(key, "0")?;
+        let string = self.get_string_or_insert_mut(key, "0")?;
 
-        decrement(entry, by)
+        let mut integer_value: i64 = string.parse().map_err(|_| Error::NoInteger)?;
+        integer_value = integer_value.checked_sub(by).ok_or(Error::NoInteger)?;
+        *string = integer_value.to_string();
+
+        Ok(integer_value)
     }
 
     pub fn set(
@@ -116,19 +123,19 @@ impl Dictionary {
         Ok(list.range(start..=end).collect())
     }
 
-    pub fn left_push(&mut self, key: &str, items: Vec<Cow<str>>) -> Result<i64, Error> {
+    pub fn left_push(&mut self, key: &str, items: Vec<String>) -> Result<i64, Error> {
         let list = self.get_list_or_insert_mut(key)?;
         for item in items {
-            list.push_front(item.into_owned());
+            list.push_front(item);
         }
 
         Ok(list.len() as i64)
     }
 
-    pub fn right_push(&mut self, key: &str, items: Vec<Cow<str>>) -> Result<i64, Error> {
+    pub fn right_push(&mut self, key: &str, items: Vec<String>) -> Result<i64, Error> {
         let list = self.get_list_or_insert_mut(key)?;
         for item in items {
-            list.push_back(item.into_owned());
+            list.push_back(item);
         }
 
         Ok(list.len() as i64)
@@ -404,24 +411,4 @@ impl From<rdb::Value> for Entry {
 
         Entry::new(entry_type, value.expires_at)
     }
-}
-
-fn increment(string: &mut String, by: i64) -> Result<i64, Error> {
-    let mut integer_value: i64 = string.parse().map_err(|_| Error::NoInteger)?;
-    integer_value = integer_value
-        .checked_add(by)
-        .ok_or(Error::NoInteger)?;
-    *string = integer_value.to_string();
-
-    Ok(integer_value)
-}
-
-fn decrement(string: &mut String, by: i64) -> Result<i64, Error> {
-    let mut integer_value: i64 = string.parse().map_err(|_| Error::NoInteger)?;
-    integer_value = integer_value
-        .checked_sub(by)
-        .ok_or(Error::NoInteger)?;
-    *string = integer_value.to_string();
-
-    Ok(integer_value)
 }

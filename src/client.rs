@@ -9,7 +9,7 @@ use std::time::Instant;
 
 pub struct Client {
     tcp_stream: TcpStream,
-    resp_parser: resp::Parser,
+    resp_parser: resp::StreamingParser,
     published: Vec<Value>,
 }
 
@@ -20,7 +20,7 @@ impl Client {
 
         Ok(Client {
             tcp_stream,
-            resp_parser: resp::Parser::default(),
+            resp_parser: resp::StreamingParser::default(),
             published: Vec::new(),
         })
     }
