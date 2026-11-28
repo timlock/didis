@@ -1,5 +1,6 @@
 use crate::resp::{Error, ParsedValue, Reference, Value};
 use std::mem;
+use std::task::Poll::Pending;
 
 pub fn parse(value: &[u8]) -> Result<ParsedValue<'_, Reference<'_>, StreamingParser>, Error> {
     match expect_value(value)? {
@@ -94,6 +95,10 @@ impl<'a> StreamingParser {
         }
 
         Ok(values)
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self.state, ParserState::None)
     }
 }
 

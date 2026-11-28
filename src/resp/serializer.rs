@@ -1,30 +1,31 @@
 use crate::resp::Reference;
 use std::io;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Seek, SeekFrom, Write};
 
-pub struct Serializer<'a> {
-    buf: Cursor<&'a mut [u8]>,
+pub struct Serializer<T: Write + Seek> {
+    buf: T,
 }
 
-impl<'a> Serializer<'a> {
-    
-    pub fn new(buf: &'a mut [u8]) -> Serializer<'a> {
-        Serializer{
-            buf: Cursor::new(buf),
-        }
+impl<T: Write + Seek> Serializer<T> {
+    pub fn new(buf: T) -> Serializer<T> {
+        Serializer { buf }
     }
-    
+
     pub fn write(&mut self, value: Reference) -> io::Result<u64> {
-        let start = self.buf.position();
+        let start = self.buf.stream_position()?;
         match self.inner_write(value) {
             Ok(()) => {}
             Err(err) => {
-                self.buf.set_position(start);
+                self.buf.seek(SeekFrom::Start(start))?;
                 return Err(err);
             }
         }
 
-        Ok((self.buf.position() - start))
+        Ok(self.buf.stream_position()? - start)
+    }
+
+    pub fn position(&mut self) -> io::Result<usize> {
+        self.buf.stream_position().map(|pos| pos as usize)
     }
 
     fn inner_write(&mut self, value: Reference) -> io::Result<()> {

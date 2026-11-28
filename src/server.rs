@@ -1,6 +1,6 @@
 use crate::async_io::buf::BufWriter;
 use crate::async_io::mpsc::{Receiver, Sender, channel};
-use crate::async_io::runtime::spawn;
+use crate::async_io::runtime::{acquire_buffer, return_buffer, spawn};
 use crate::async_io::select::{
     SelectResult, SelectTripleResult, select_triple, select_without_drop,
 };
@@ -11,7 +11,8 @@ use crate::controller::Controller;
 use crate::pubsub::Message;
 use crate::resp::{Serializer, ValOrRef, Value};
 use crate::{command, dictionary, resp};
-use log::{error, info, warn};
+use log::{error, info, trace, warn};
+use std::io::Cursor;
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{RecvError, SendError};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self},
+    mem,
     net::SocketAddr,
 };
 
@@ -72,72 +74,17 @@ impl Server {
             warn!("Could not signal observers that server is listening: {err}");
         }
 
-        let connections = self.connections.clone();
         let (command_sender, command_receiver) = channel::<(u64, SliceMut)>();
+
+        let mut command_handler = CommandHandler {
+            receiver: command_receiver,
+            controller,
+            incomplete: HashMap::new(),
+            connections: self.connections.clone(),
+        };
         spawn(async move {
-            let mut buffer_out = vec![0u8; BUFFER_SIZE];
-
-            'outer: loop {
-                let (sender_id, mut slice_mut) = match command_receiver.recv().await {
-                    Ok(r) => r,
-                    Err(_) => continue,
-                };
-
-                let mut remaining = slice_mut.as_ref();
-                let mut serializer = Serializer::new(&mut buffer_out);
-                let mut n = 0;
-
-                loop {
-                    let start = Instant::now();
-
-                    let response = match command::parse_command(remaining) {
-                        Ok((command, position)) => {
-                            info!("Received command: {}", command);
-
-                            if let Some(response) = controller.handle_command(sender_id, command) {
-                                info!("Generated response {response}",);
-                                remaining = &remaining[position..];
-
-                                Some(response)
-                            } else {
-                                None
-                            }
-                        }
-                        Err(Error::Resp(resp::Error::Truncated)) => {
-                            // TODO save unfinished command
-                            break;
-                        }
-                        Err(err) => {
-                            warn!("Received faulty command: {:?}", err);
-                            Some(ValOrRef::Val(Value::SimpleError(err.to_string())))
-                        }
-                    };
-
-                    info!("Handling command took {:?}", start.elapsed());
-
-                    if let Some(response) = response {
-                        // TODO split large responses
-                        n += serializer.write(response.as_ref()).unwrap();
-                    }
-                }
-
-                if let Some(s) = connections.lock().unwrap().get(&sender_id) {
-                    (buffer_out, slice_mut) =
-                        (slice_mut.into_inner(), buffer_out.slice_mut(..n as usize));
-
-                    match s.send(slice_mut) {
-                        Ok(()) => {}
-                        Err(SendError(slice_mut)) => {
-                            connections.lock().unwrap().remove(&sender_id);
-                            controller.remove_client(&sender_id);
-                            warn!("Tried to send response to closed connection");
-                            continue 'outer;
-                        }
-                    };
-                } else {
-                    warn!("Tried to send response to closed connection");
-                }
-            }
+            command_handler.run().await;
+            info!("Stopped command handler");
         });
 
         loop {
@@ -157,7 +104,7 @@ impl Server {
                     let (sender, receiver) = channel();
                     self.connections.lock().unwrap().insert(client_id, sender);
                     let buf_writer = BufWriter::new(stream.try_clone()?);
-                    let mut connection = Connection {
+                    let mut connection = ConnectionHandler {
                         client_id,
                         receiver,
                         buf_writer,
@@ -247,7 +194,128 @@ impl ServerHandle {
     }
 }
 
-struct Connection {
+struct CommandHandler {
+    receiver: Receiver<(u64, SliceMut)>,
+    controller: Controller,
+    incomplete: HashMap<u64, Vec<u8>>,
+    connections: Arc<Mutex<HashMap<u64, Sender<SliceMut>>>>,
+}
+
+impl CommandHandler {
+    async fn run(&mut self) {
+        let mut buffer_out = acquire_buffer();
+
+        'outer: while let Ok((sender_id, slice_mut)) = self.receiver.recv().await {
+            let mut slice_mut = match self.incomplete.remove(&sender_id) {
+                Some(mut buf) => {
+                    buf.extend_from_slice(slice_mut.as_ref());
+                    return_buffer(slice_mut.into_inner());
+                    buf.slice_mut(..)
+                }
+                None => slice_mut,
+            };
+            let mut remaining_input = slice_mut.as_ref();
+            let mut serializer = Serializer::new(Cursor::new(&mut buffer_out));
+            let mut bytes_to_send = 0;
+
+            while !remaining_input.is_empty() {
+                let start = Instant::now();
+
+                let result = match command::parse_command(remaining_input) {
+                    Err(Error::Resp(resp::Error::Truncated)) => {
+                        match self.incomplete.get_mut(&sender_id) {
+                            Some(buf) => {
+                                buf.extend_from_slice(remaining_input);
+                                return_buffer(slice_mut.into_inner());
+                            }
+                            None => {
+                                let remaining_len = remaining_input.len();
+                                let mut buf = slice_mut.into_inner();
+                                drop(buf.drain(..buf.len() - remaining_len));
+                                self.incomplete.insert(sender_id, buf);
+                            }
+                        }
+
+                        slice_mut = acquire_buffer().slice_mut(..);
+                        break;
+                    }
+                    other => other,
+                };
+
+                let response_value = match result {
+                    Ok((command, position)) => {
+                        info!("Received command: {}", command);
+                        remaining_input = &remaining_input[position..];
+
+                        match self.controller.handle_command(sender_id, command) {
+                            Ok(Some(response_value)) => {
+                                info!("Generated response {response_value}",);
+                                Some(response_value)
+                            }
+                            Ok(None) => None,
+                            Err(err) => Some(ValOrRef::Val(Value::SimpleError(err.to_string()))),
+                        }
+                    }
+                    Err(err) => {
+                        warn!("Received faulty command: {:?}", err);
+                        Some(ValOrRef::Val(Value::SimpleError(err.to_string())))
+                    }
+                };
+
+                info!("Handling command took {:?}", start.elapsed());
+
+                if let Some(response) = response_value {
+                    bytes_to_send += match serializer.write(response.as_ref()) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            self.remove_client(sender_id);
+                            warn!("Could not serialize response: {}", err);
+                            continue 'outer;
+                        }
+                    };
+                }
+            }
+
+            if bytes_to_send == 0 {
+                return_buffer(slice_mut.into_inner());
+            } else {
+                (buffer_out, slice_mut) = (
+                    slice_mut.into_inner(),
+                    buffer_out.slice_mut(..bytes_to_send as usize),
+                );
+                if let Err(SendError(slice_mut)) = self.send_response(sender_id, slice_mut) {
+                    warn!("Tried to send response to closed connection");
+                    return_buffer(slice_mut.into_inner());
+                    self.remove_client(sender_id);
+
+                    continue 'outer;
+                }
+            }
+        }
+
+        info!("Closing command handler task");
+    }
+
+    fn send_response(
+        &self,
+        client_id: u64,
+        slice_mut: SliceMut,
+    ) -> Result<(), SendError<SliceMut>> {
+        if let Some(s) = self.connections.lock().unwrap().get(&client_id) {
+            s.send(slice_mut)
+        } else {
+            Err(SendError(slice_mut))
+        }
+    }
+
+    fn remove_client(&mut self, client_id: u64) {
+        self.connections.lock().unwrap().remove(&client_id);
+        self.controller.remove_client(&client_id);
+        self.incomplete.remove(&client_id);
+    }
+}
+
+struct ConnectionHandler {
     client_id: u64,
     receiver: Receiver<SliceMut>,
     stream: TcpStream,
@@ -256,16 +324,16 @@ struct Connection {
     command_sender: Sender<(u64, SliceMut)>,
 }
 
-impl Connection {
+impl ConnectionHandler {
     async fn serve(&mut self) -> io::Result<()> {
-        let mut buffer_in = vec![0u8; BUFFER_SIZE];
+        let buffer_in = acquire_buffer();
 
         let mut receive_fut = self.stream.async_read(buffer_in.slice_mut(..));
         let mut pub_sub_fut = self.receiver.recv();
 
         loop {
             match select_without_drop(receive_fut, pub_sub_fut).await {
-                SelectResult::A(((received, mut buffer), pending_fut)) => {
+                SelectResult::A(((received, mut slice_mut), pending_fut)) => {
                     let received = received?;
                     if received == 0 {
                         return io::Result::Ok(());
@@ -274,42 +342,36 @@ impl Connection {
                     info!("Received {} bytes from client {}", received, self.client_id);
 
                     self.command_sender
-                        .send((self.client_id, buffer.slice_mut(..received)))
+                        .send((self.client_id, slice_mut.slice_mut(..received)))
                         .unwrap();
 
-                    // TODO may block forever when sent message was incomplete
-                    buffer = self.receiver.recv().await.unwrap();
-
-                    info!(
-                        "Writing {} bytes to client {}",
-                        buffer.len(),
-                        self.client_id
-                    );
-
-                    let (result, buffer) = self.buf_writer.async_write_all(buffer.slice(..)).await;
-                    result?;
-
-                    self.buf_writer.flush().await?;
-
-                    buffer_in = buffer.into_inner();
+                    let buffer_in = acquire_buffer();
                     receive_fut = self.stream.async_read(buffer_in.slice_mut(..));
                     pub_sub_fut = pending_fut;
                 }
-                SelectResult::B((value, pending_fut)) => {
+                SelectResult::B((slice_mut, pending_fut)) => {
                     pub_sub_fut = self.receiver.recv();
                     receive_fut = pending_fut;
 
-                    let value = match value {
+                    let slice_mut = match slice_mut {
                         Ok(value) => value,
                         Err(RecvError) => {
                             warn!("pub sub sender got closed");
                             continue;
                         }
                     };
+                    info!(
+                        "Writing {} bytes to client {}",
+                        slice_mut.len(),
+                        self.client_id
+                    );
 
-                    let (result, buf) = self.buf_writer.async_write_all(value.slice(..)).await;
+                    let (result, slice) =
+                        self.buf_writer.async_write_all(slice_mut.slice(..)).await;
                     result?;
                     self.buf_writer.flush().await?;
+
+                    return_buffer(slice.into_inner());
                 }
             };
         }

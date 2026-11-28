@@ -1,5 +1,5 @@
 use crate::resp::{Error, ValueType};
-use std::io::{BufRead, Cursor, Read, Seek};
+use std::io::{BufRead, Cursor, Read, Seek, SeekFrom};
 
 
 pub struct ArrayParser<'a> {
@@ -116,6 +116,10 @@ impl<'a> Linter<'a> {
 
     pub fn read_string(&mut self, n: usize) -> Result<&'a str, Error> {
         let start = self.position();
+        if start + n > self.slice.get_ref().len(){
+            return Err(Error::Truncated);
+        }
+        
         self.slice.seek_relative(n as i64)?;
         let line = &self.slice.get_ref()[start..start + n];
 

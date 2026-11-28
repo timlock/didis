@@ -32,15 +32,19 @@ impl Controller {
             messages_receiver,
         )
     }
-    pub fn handle_command(&mut self, client_id: u64, command: Command) -> Option<ValOrRef<'_>> {
+    pub fn handle_command<'a, 'b: 'a>(
+        &'a mut self,
+        client_id: u64,
+        command: Command<'b>,
+    ) -> Result<Option<ValOrRef<'a>>, Error> {
         let result: ValOrRef = match command {
             Command::Ping(None) => Reference::SimpleString("PONG").into(),
-            Command::Ping(Some(text)) => Value::BulkString(text.to_owned()).into(),
-            Command::Echo(s) => Value::BulkString(s.to_owned()).into(),
-            Command::Get(key) => match self.dictionary.get(&key) {
+            Command::Ping(Some(text)) => Reference::BulkString(text).into(),
+            Command::Echo(text) => Reference::BulkString(text).into(),
+            Command::Get(key) => match self.dictionary.get(key) {
                 Ok(Some(value)) => Reference::BulkString(value).into(),
-                Ok(None) => Value::Null.into(),
-                Err(err) => Value::SimpleError(err.to_string()).into(),
+                Ok(None) => Reference::Null.into(),
+                Err(err) => return Err(err),
             },
             Command::Set {
                 key,
@@ -57,10 +61,10 @@ impl Controller {
                     expire_rule,
                 ) {
                     Ok(Some(old_value)) => Value::BulkString(old_value).into(),
-                    Ok(None) if !get => Value::ok().into(),
-                    Ok(None) => Value::Null.into(),
-                    Err(Error::OverrideConflict) => Value::Null.into(),
-                    Err(err) => Value::SimpleError(err.to_string()).into(),
+                    Ok(None) if !get => Reference::ok().into(),
+                    Ok(None) => Reference::Null.into(),
+                    Err(Error::OverrideConflict) => Reference::Null.into(),
+                    Err(err) => return Err(err),
                 }
             }
             Command::ConfigGet(key) => {
@@ -79,7 +83,7 @@ impl Controller {
                     .into()
                 }
             }
-            Command::Client => Value::ok().into(), // minimal implementation to allow benchmarking with redis-benchmark
+            Command::Client => Reference::ok().into(), // minimal implementation to allow benchmarking with redis-benchmark
             Command::Exists(keys) => {
                 let mut count = 0;
                 for key in keys {
@@ -88,61 +92,55 @@ impl Controller {
                     }
                 }
 
-                Value::Integer(count).into()
+                Reference::Integer(count).into()
             }
             Command::Delete(keys) => {
                 let mut count = 0;
                 for key in keys {
-                    if self.dictionary.delete(&key) {
+                    if self.dictionary.delete(key) {
                         count += 1;
                     }
                 }
 
-                Value::Integer(count).into()
+                Reference::Integer(count).into()
             }
-            Command::Increment(key) => match self.dictionary.increment(key.as_ref(), 1) {
-                Ok(value) => ValOrRef::Val(Value::Integer(value)),
-                Err(err) => ValOrRef::Val(Value::SimpleError(err.to_string())),
-            },
-            Command::IncrementBy(key, by) => match self.dictionary.increment(key.as_ref(), by) {
-                Ok(value) => ValOrRef::Val(Value::Integer(value)),
-                Err(err) => ValOrRef::Val(Value::SimpleError(err.to_string())),
-            },
-            Command::Decrement(key) => match self.dictionary.decrement(key.as_ref(), 1) {
-                Ok(value) => ValOrRef::Val(Value::Integer(value)),
-                Err(err) => ValOrRef::Val(Value::SimpleError(err.to_string())),
-            },
-            Command::DecrementBy(key, by) => match self.dictionary.decrement(key.as_ref(), by) {
-                Ok(value) => ValOrRef::Val(Value::Integer(value)),
-                Err(err) => ValOrRef::Val(Value::SimpleError(err.to_string())),
-            },
+            Command::Increment(key) => {
+                let value = self.dictionary.increment(key.as_ref(), 1)?;
+                ValOrRef::Ref(Reference::Integer(value))
+            }
+            Command::IncrementBy(key, by) => {
+                let value = self.dictionary.increment(key.as_ref(), by)?;
+                ValOrRef::Ref(Reference::Integer(value))
+            }
+            Command::Decrement(key) => {
+                let value = self.dictionary.decrement(key.as_ref(), 1)?;
+                ValOrRef::Ref(Reference::Integer(value))
+            }
+            Command::DecrementBy(key, by) => {
+                let value = self.dictionary.decrement(key.as_ref(), by)?;
+                ValOrRef::Ref(Reference::Integer(value))
+            }
             Command::ListRange(key, start, end) => {
-                match self.dictionary.list_range(key.as_ref(), start, end) {
-                    Ok(items) => {
-                        let references = items
-                            .into_iter()
-                            .map(|item| Reference::BulkString(item))
-                            .collect();
+                let items = self.dictionary.list_range(key.as_ref(), start, end)?;
+                let references = items
+                    .into_iter()
+                    .map(|item| Reference::BulkString(item))
+                    .collect();
 
-                        ValOrRef::Ref(Reference::Array(references))
-                    }
-                    Err(err) => ValOrRef::Val(Value::SimpleError(err.to_string())),
-                }
+                ValOrRef::Ref(Reference::Array(references))
             }
-            Command::LeftPush(key, items) => match self
-                .dictionary
-                .left_push(key.as_ref(), items.into_iter().map(str::to_owned).collect())
-            {
-                Ok(len) => ValOrRef::Val(Value::Integer(len)),
-                Err(err) => ValOrRef::Val(Value::SimpleError(err.to_string())),
-            },
-            Command::RightPush(key, items) => match self
-                .dictionary
-                .right_push(key.as_ref(), items.into_iter().map(str::to_owned).collect())
-            {
-                Ok(len) => ValOrRef::Val(Value::Integer(len)),
-                Err(err) => ValOrRef::Val(Value::SimpleError(err.to_string())),
-            },
+            Command::LeftPush(key, items) => {
+                let len = self
+                    .dictionary
+                    .left_push(key.as_ref(), items.into_iter().map(str::to_owned).collect())?;
+                ValOrRef::Ref(Reference::Integer(len))
+            }
+            Command::RightPush(key, items) => {
+                let len = self
+                    .dictionary
+                    .right_push(key.as_ref(), items.into_iter().map(str::to_owned).collect())?;
+                ValOrRef::Ref(Reference::Integer(len))
+            }
             Command::Subscribe(channels) => {
                 for channel in channels {
                     let channel = channel.to_owned();
@@ -158,7 +156,7 @@ impl Controller {
                         .send(message)
                         .expect("Pub Sub queue should be alive as long as the server");
                 }
-                return None;
+                return Ok(None);
             }
             Command::Unsubscribe(channels) => {
                 for channel in channels {
@@ -178,7 +176,7 @@ impl Controller {
                         .send(message)
                         .expect("Pub Sub queue should be alive as long as the server");
                 }
-                return None;
+                return Ok(None);
             }
             Command::Publish { channel, message } => {
                 let subscribers: Vec<u64> =
@@ -190,31 +188,30 @@ impl Controller {
                     .send(message)
                     .expect("Pub Sub queue should be alive as long as the server");
 
-                Value::Integer(subscribers_len).into()
+                Reference::Integer(subscribers_len).into()
             }
-            Command::Save => match self.save() {
-                Ok(()) => ValOrRef::Ref(Reference::SimpleString("ok")),
-                Err(simple_error) => ValOrRef::Val(simple_error),
+            Command::Save => {
+                self.save()?;
+                ValOrRef::Ref(Reference::SimpleString("ok"))
+            }
+            Command::BackgroundSave(scheduled) => match self.background_save(scheduled)? {
+                true => ValOrRef::Ref(Reference::SimpleString("Background saving started")),
+                false => ValOrRef::Ref(Reference::SimpleString("Background saving scheduled")),
             },
-            Command::BackgroundSave(scheduled) => match self.background_save(scheduled) {
-                Ok(true) => ValOrRef::Ref(Reference::SimpleString("Background saving started")),
-                Ok(false) => ValOrRef::Ref(Reference::SimpleString("Background saving scheduled")),
-                Err(simple_error) => ValOrRef::Val(simple_error),
-            },
-            Command::LastSave => match self.last_save.duration_since(SystemTime::UNIX_EPOCH) {
-                Ok(duration) => ValOrRef::Val(Value::Integer(duration.as_secs() as i64)),
-                Err(_) => ValOrRef::Ref(Reference::SimpleError("System clock error")),
+            Command::LastSave => {
+                let duration = self.last_save.duration_since(SystemTime::UNIX_EPOCH)?;
+                ValOrRef::Ref(Reference::Integer(duration.as_secs() as i64))
             },
             Command::Expire {
                 key,
                 seconds,
                 expire_rule,
             } => match self.dictionary.expire(key.as_ref(), seconds, expire_rule) {
-                true => ValOrRef::Val(Value::Integer(1)),
-                false => ValOrRef::Val(Value::Integer(0)),
+                true => ValOrRef::Ref(Reference::Integer(1)),
+                false => ValOrRef::Ref(Reference::Integer(0)),
             },
         };
-        Some(result)
+        Ok(Some(result))
     }
 
     pub fn remove_client(&mut self, client_id: &u64) {
@@ -249,7 +246,7 @@ impl Controller {
         Ok(())
     }
 
-    pub fn save(&mut self) -> Result<(), Value> {
+    pub fn save(&mut self) -> Result<(), Error> {
         let rdb = self.dictionary.snapshot();
         let bytes = Vec::<u8>::try_from(&rdb)?;
 
@@ -262,7 +259,7 @@ impl Controller {
         Ok(())
     }
 
-    pub fn background_save(&mut self, scheduled: bool) -> Result<bool, Value> {
+    pub fn background_save(&mut self, scheduled: bool) -> Result<bool, Error> {
         while let Some(result) = self.background_jobs.pop_if_done() {
             result?;
         }
@@ -272,9 +269,7 @@ impl Controller {
                 self.background_jobs.push_scheduled();
                 Ok(false)
             } else {
-                Err(Value::simple_error(
-                    "There is already a save process running",
-                ))
+                Err(Error::BackgroundSaveAlreadyInProgress)
             };
         }
 

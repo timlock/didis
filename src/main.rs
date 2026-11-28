@@ -8,7 +8,7 @@ use std::str::FromStr;
 use std::thread;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    logger::init(Level::Info)?;
+    logger::init(Level::Warn)?;
 
     // TODO multithreaded is slower than single threaded
     let threads = thread::available_parallelism()?.get() - 1;

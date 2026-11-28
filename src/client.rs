@@ -47,19 +47,20 @@ impl Client {
     }
 
     pub async fn receive(&mut self) -> Result<Vec<Value>, resp::Error> {
-        let mut bytes = Vec::new();
-        let mut buf = Box::new([0u8; 1024]).slice_mut(..);
+        let mut buf = Box::new([0u8; 4096]).slice_mut(..);
+        let mut values = Vec::new();
         loop {
             let (n, b) = self.tcp_stream.async_read(buf).await;
             let n = n?;
             buf = b;
-            bytes.extend_from_slice(&buf[..n]);
-            if n < buf.len() {
+            let parsed = self.resp_parser.parse_all(&buf[..n])?;
+            values.extend_from_slice(parsed.as_slice());
+
+            if self.resp_parser.is_done() {
                 break;
             }
         }
 
-        let values = self.resp_parser.parse_all(bytes.as_slice())?;
         let values = self.remove_pub_sub_messages(values);
 
         Ok(values)

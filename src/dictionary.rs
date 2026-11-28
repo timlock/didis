@@ -3,9 +3,9 @@ use crate::storage::rdb;
 use crate::storage::rdb::RDB;
 use std::cmp::min;
 use std::collections::VecDeque;
-use std::fmt::{Display, Formatter};
-use std::time::Duration;
-use std::{collections::HashMap, error, io, time::SystemTime};
+use std::fmt::{Display, Formatter, Pointer};
+use std::time::{Duration, SystemTimeError};
+use std::{collections::HashMap, error, io, time, time::SystemTime};
 
 #[derive(Default)]
 pub struct Dictionary {
@@ -271,6 +271,8 @@ pub enum Error {
     WrongType,
     Io(io::Error),
     Persistence(rdb::Error),
+    BackgroundSaveAlreadyInProgress,
+    SystemTimeError(SystemTimeError),
 }
 
 impl Display for Error {
@@ -290,6 +292,10 @@ impl Display for Error {
             }
             Error::Io(err) => err.fmt(f),
             Error::Persistence(err) => err.fmt(f),
+            Error::BackgroundSaveAlreadyInProgress => {
+                write!(f, "There is already a save process running")
+            }
+            Error::SystemTimeError(err) => err.fmt(f),
         }
     }
 }
@@ -303,6 +309,12 @@ impl From<io::Error> for Error {
 impl From<rdb::Error> for Error {
     fn from(value: rdb::Error) -> Self {
         Error::Persistence(value)
+    }
+}
+
+impl From<time::SystemTimeError> for Error {
+    fn from(value: SystemTimeError) -> Self {
+        Error::SystemTimeError(value)
     }
 }
 

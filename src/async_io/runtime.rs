@@ -1,6 +1,8 @@
 use crate::async_io::driver::Driver;
+use crate::server::BUFFER_SIZE;
 use log::{error, info, warn};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::pin::{Pin, pin};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, mpsc};
@@ -12,13 +14,14 @@ use std::{io, thread};
 const POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
 thread_local! {
-    pub static CURRENT: RefCell<Option<Ctx> > =  RefCell::new(None) ;
+    pub static CURRENT: RefCell<Option<Ctx> > =  const { RefCell::new(None) } ;
 }
 
 pub struct Ctx {
     pub scheduler: Arc<Mutex<Scheduler>>,
     executor: Executor,
     pub driver: RefCell<Driver>,
+    pub buffer_pool: RefCell<VecDeque<Vec<u8>>>,
 }
 
 struct Task {
@@ -129,13 +132,8 @@ impl Executor {
 
     // TODO limit tasks to poll to prevent io starvation?
     pub fn try_poll(&self) {
-        loop {
-            match self.task_queue.try_recv() {
-                Ok(task) => {
-                     let _ = task.poll();
-                }
-                Err(_) => break,
-            }
+        while let Ok(task) = self.task_queue.try_recv() {
+            let _ = task.poll();
         }
     }
 }
@@ -168,10 +166,13 @@ impl Runtime {
         let driver = RefCell::new(Driver::new(io_queue_depth)?);
         let (executor, handle) = Executor::new();
         scheduler.clone().lock().unwrap().register(handle);
+        let mut buffer_pool = VecDeque::with_capacity(128);
+        buffer_pool.resize(128, vec![0u8; BUFFER_SIZE]);
         CURRENT.set(Some(Ctx {
             scheduler: scheduler.clone(),
             executor,
             driver,
+            buffer_pool: RefCell::new(buffer_pool),
         }));
 
         let (sender, receiver) = mpsc::channel();
@@ -191,10 +192,13 @@ impl Runtime {
                 };
                 let (executor, handle) = Executor::new();
                 scheduler.lock().unwrap().register(handle);
+                let mut buffer_pool = VecDeque::with_capacity(128);
+                buffer_pool.resize(128, vec![0u8; BUFFER_SIZE]);
                 CURRENT.set(Some(Ctx {
                     scheduler,
                     executor,
                     driver,
+                    buffer_pool: RefCell::new(buffer_pool),
                 }));
 
                 let (stop_sender, stop_receiver) = channel();
@@ -296,6 +300,31 @@ where
             future,
             ctx.as_ref().unwrap().scheduler.lock().unwrap().next(),
         )
+    })
+}
+
+pub fn acquire_buffer() -> Vec<u8> {
+    CURRENT.with_borrow(|ctx| {
+        ctx.as_ref()
+            .unwrap()
+            .buffer_pool
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| vec![0u8; BUFFER_SIZE])
+    })
+}
+
+pub fn return_buffer(mut buf: Vec<u8>) {
+    if buf.capacity() > BUFFER_SIZE {
+        buf.resize(BUFFER_SIZE, 0);
+    }
+
+    CURRENT.with_borrow(|ctx| {
+        ctx.as_ref()
+            .unwrap()
+            .buffer_pool
+            .borrow_mut()
+            .push_back(buf)
     })
 }
 
