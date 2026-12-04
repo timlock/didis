@@ -222,19 +222,9 @@ impl CommandHandler {
                 let start = Instant::now();
 
                 let result = match command::parse_command(remaining_input) {
-                    Err(Error::Resp(resp::Error::Truncated)) => {
-                        match self.incomplete.get_mut(&sender_id) {
-                            Some(buf) => {
-                                buf.extend_from_slice(remaining_input);
-                                return_buffer(slice_mut.into_inner());
-                            }
-                            None => {
-                                let remaining_len = remaining_input.len();
-                                let mut buf = slice_mut.into_inner();
-                                drop(buf.drain(..buf.len() - remaining_len));
-                                self.incomplete.insert(sender_id, buf);
-                            }
-                        }
+                    (Err(Error::Resp(resp::Error::Truncated)), _) => {
+                        let remaining_input_len = remaining_input.len();
+                        self.store_incomplete(sender_id, slice_mut, remaining_input_len);
 
                         slice_mut = acquire_buffer().slice_mut(..);
                         break;
@@ -243,7 +233,7 @@ impl CommandHandler {
                 };
 
                 let response_value = match result {
-                    Ok((command, position)) => {
+                    (Ok(command), position) => {
                         info!("Received command: {}", command);
                         remaining_input = &remaining_input[position..];
 
@@ -256,8 +246,15 @@ impl CommandHandler {
                             Err(err) => Some(ValOrRef::Val(Value::SimpleError(err.to_string()))),
                         }
                     }
-                    Err(err) => {
+                    (Err(Error::Resp(err)), _) => {
+                        warn!("Received invalid resp: {:?}", err);
+                        //TODO close connection after the error has been delivered to the client
+                        Some(ValOrRef::Val(Value::SimpleError(err.to_string())))
+                    }
+                    (Err(err), position) => {
                         warn!("Received faulty command: {:?}", err);
+                        remaining_input = &remaining_input[position..];
+
                         Some(ValOrRef::Val(Value::SimpleError(err.to_string())))
                     }
                 };
@@ -294,6 +291,22 @@ impl CommandHandler {
         }
 
         info!("Closing command handler task");
+    }
+
+    fn store_incomplete(&mut self, sender_id: u64, slice_mut: SliceMut, remaining_len: usize) {
+        match self.incomplete.get_mut(&sender_id) {
+            Some(buf) => {
+                let slice_mut_len = slice_mut.len();
+                let remaining = slice_mut.slice(slice_mut_len - remaining_len..);
+                buf.extend_from_slice(&remaining);
+                return_buffer(remaining.into_inner());
+            }
+            None => {
+                let mut buf = slice_mut.into_inner();
+                drop(buf.drain(..buf.len() - remaining_len));
+                self.incomplete.insert(sender_id, buf);
+            }
+        }
     }
 
     fn send_response(
@@ -339,7 +352,11 @@ impl ConnectionHandler {
                         return io::Result::Ok(());
                     }
 
-                    info!("Received {} bytes from client {}", received, self.client_id);
+                    info!(
+                        "Received {:?} bytes from client {}",
+                        str::from_utf8(&slice_mut.as_ref()[..received]).unwrap(),
+                        self.client_id
+                    );
 
                     self.command_sender
                         .send((self.client_id, slice_mut.slice_mut(..received)))

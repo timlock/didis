@@ -3,7 +3,7 @@ use didis::client::Client;
 use didis::command::{Command, OverwriteRule};
 use didis::resp::Value;
 use didis::server::{BUFFER_SIZE, Server, ServerHandle};
-use didis::{dictionary, logger};
+use didis::{dictionary, logger, resp};
 use log::Level;
 use std::net::SocketAddr;
 use std::ops::AddAssign;
@@ -26,7 +26,11 @@ fn next_port() -> u64 {
     *guard
 }
 
-async fn launch_server() -> (SocketAddr, ServerHandle, TaskHandle<Result<(), dictionary::Error>>) {
+async fn launch_server() -> (
+    SocketAddr,
+    ServerHandle,
+    TaskHandle<Result<(), dictionary::Error>>,
+) {
     let address = SocketAddr::from_str(format!("127.0.0.1:{}", next_port()).as_str()).unwrap();
     let mut server = Server::new(address);
     let mut server_handle = server.handle();
@@ -48,7 +52,7 @@ async fn launch_server() -> (SocketAddr, ServerHandle, TaskHandle<Result<(), dic
 fn set_value() -> Result<(), Box<dyn std::error::Error>> {
     initialize();
 
-    let runtime = Runtime::new(256,0)?;
+    let runtime = Runtime::new(256, 0)?;
     runtime.block_on(async {
         let (address, server_handle, task_handle) = launch_server().await;
 
@@ -92,7 +96,7 @@ fn set_value() -> Result<(), Box<dyn std::error::Error>> {
 fn set_value_batch() -> Result<(), Box<dyn std::error::Error>> {
     initialize();
 
-    let runtime = Runtime::new(256,0)?;
+    let runtime = Runtime::new(256, 0)?;
     runtime.block_on(async {
         let (address, server_handle, task_handle) = launch_server().await;
 
@@ -153,10 +157,96 @@ fn set_value_batch() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn invalid_command_does_not_ruin_batch() -> Result<(), Box<dyn std::error::Error>> {
+    initialize();
+
+    let runtime = Runtime::new(256, 0)?;
+    runtime.block_on(async {
+        let (address, server_handle, task_handle) = launch_server().await;
+
+        println!("Connecting to server on {}", address);
+        let mut client = Client::connect(&address)?;
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            &Command::Set {
+                key: "Key1",
+                value: "Value1",
+                overwrite_rule: None,
+                get: false,
+                expire_rule: None,
+            }
+            .to_bytes(),
+        );
+
+        bytes.extend_from_slice(
+            &Command::Set {
+                key: "Key2",
+                value: "Value2",
+                overwrite_rule: None,
+                get: false,
+                expire_rule: None,
+            }
+            .to_bytes(),
+        );
+
+        bytes.extend_from_slice(&Command::Get("Key1").to_bytes());
+        bytes.extend_from_slice(
+            &resp::Reference::Array(vec![resp::Reference::BulkString("invalid")]).to_bytes(),
+        );
+
+        bytes.extend_from_slice(&Command::Get("Key2").to_bytes());
+
+        bytes.extend_from_slice(
+            &Command::Set {
+                key: "Key1",
+                value: "should not be applied",
+                overwrite_rule: Some(OverwriteRule::NotExists),
+                get: true,
+                expire_rule: None,
+            }
+            .to_bytes(),
+        );
+
+        bytes.extend_from_slice(
+            &Command::Set {
+                key: "Key2",
+                value: "Value2 updated",
+                overwrite_rule: None,
+                get: true,
+                expire_rule: None,
+            }
+            .to_bytes(),
+        );
+
+        bytes.extend_from_slice(&Command::Get("Key2").to_bytes());
+
+        let response = client.send_raw(bytes).await?;
+        assert_eq!(8, response.len());
+        assert_eq!(Value::ok(), response[0]);
+        assert_eq!(Value::ok(), response[1]);
+        assert_eq!(Value::BulkString(String::from("Value1")), response[2]);
+        assert_eq!(Value::SimpleError(String::from("Command invalid is unknown")), response[3]);
+        assert_eq!(Value::BulkString(String::from("Value2")), response[4]);
+        assert_eq!(Value::Null, response[5]);
+        assert_eq!(Value::BulkString(String::from("Value2")), response[6]);
+        assert_eq!(
+            Value::BulkString(String::from("Value2 updated")),
+            response[7]
+        );
+
+        server_handle.stop();
+        task_handle.await?;
+
+        Ok(())
+    })
+}
+
+#[test]
 fn set_large_value() -> Result<(), Box<dyn std::error::Error>> {
     initialize();
 
-    let runtime = Runtime::new(256,0)?;
+    let runtime = Runtime::new(256, 0)?;
     runtime.block_on(async {
         let (address, server_handle, task_handle) = launch_server().await;
 
@@ -199,17 +289,14 @@ fn set_large_value() -> Result<(), Box<dyn std::error::Error>> {
 fn publish_message() -> Result<(), Box<dyn std::error::Error>> {
     initialize();
 
-    let runtime = Runtime::new(256,0)?;
+    let runtime = Runtime::new(256, 0)?;
     runtime.block_on(async {
         let (address, server_handle, task_handle) = launch_server().await;
 
         println!("Connecting to server on {}", address);
         let mut client = Client::connect(&address)?;
 
-        let subscribe_cmd = Command::Subscribe(vec![
-            "first",
-            "second",
-        ]);
+        let subscribe_cmd = Command::Subscribe(vec!["first", "second"]);
         let response = client.send(subscribe_cmd).await?;
         assert_eq!(Value::Null, response);
 
@@ -255,10 +342,7 @@ fn publish_message() -> Result<(), Box<dyn std::error::Error>> {
             published[0]
         );
 
-        let unsubscribe_cmd = Command::Unsubscribe(vec![
-            "first",
-            "second",
-        ]);
+        let unsubscribe_cmd = Command::Unsubscribe(vec!["first", "second"]);
         let response = client.send(unsubscribe_cmd).await?;
         assert_eq!(Value::Null, response);
 
@@ -294,7 +378,7 @@ fn publish_message() -> Result<(), Box<dyn std::error::Error>> {
 fn increment_value() -> Result<(), Box<dyn std::error::Error>> {
     initialize();
 
-    let runtime = Runtime::new(256,0)?;
+    let runtime = Runtime::new(256, 0)?;
     runtime.block_on(async {
         let (address, server_handle, task_handle) = launch_server().await;
 
@@ -350,7 +434,7 @@ fn increment_value() -> Result<(), Box<dyn std::error::Error>> {
 fn list() -> Result<(), Box<dyn std::error::Error>> {
     initialize();
 
-    let runtime = Runtime::new(256,0)?;
+    let runtime = Runtime::new(256, 0)?;
     runtime.block_on(async {
         let (address, server_handle, task_handle) = launch_server().await;
 
@@ -362,10 +446,7 @@ fn list() -> Result<(), Box<dyn std::error::Error>> {
 
         assert_eq!(Value::Null, response);
 
-        let lpush_cmd = Command::LeftPush(
-            "Key",
-            vec!["first", "second"],
-        );
+        let lpush_cmd = Command::LeftPush("Key", vec!["first", "second"]);
         let response = client.send(lpush_cmd).await?;
         assert_eq!(Value::Integer(2), response);
 
@@ -379,10 +460,7 @@ fn list() -> Result<(), Box<dyn std::error::Error>> {
             response
         );
 
-        let rpush_cmd = Command::RightPush(
-            "Key",
-            vec!["third", "fourth"],
-        );
+        let rpush_cmd = Command::RightPush("Key", vec!["third", "fourth"]);
         let response = client.send(rpush_cmd).await?;
         assert_eq!(Value::Integer(4), response);
 

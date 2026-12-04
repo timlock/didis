@@ -488,31 +488,31 @@ impl From<Timestamp> for SetValueExpireRule {
 impl TryFrom<&[u8]> for SetValueExpireRule {
     type Error = Error;
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        if value.starts_with(b"EX") {
+        if start_with_ignore_ascii_case(value, b"EX") {
             let trimmed = &value[2..].trim_ascii_start();
             let ascii_number = std::str::from_utf8(trimmed)?;
             let secs = ascii_number.parse()?;
             return Ok(SetValueExpireRule::ExpiresInSecs(secs));
         }
-        if value.starts_with(b"PX") {
+        if start_with_ignore_ascii_case(value, b"PX") {
             let trimmed = &value[2..].trim_ascii_start();
             let ascii_number = std::str::from_utf8(trimmed)?;
             let millis = ascii_number.parse()?;
             return Ok(SetValueExpireRule::ExpiresInMillis(millis));
         }
-        if value.starts_with(b"EXAT") {
+        if start_with_ignore_ascii_case(value, b"EXAT") {
             let trimmed = &value[4..].trim_ascii_start();
             let ascii_number = std::str::from_utf8(trimmed)?;
             let secs = ascii_number.parse()?;
             return Ok(SetValueExpireRule::ExpiresAtSecs(secs));
         }
-        if value.starts_with(b"PXAT") {
+        if start_with_ignore_ascii_case(value, b"PXAT") {
             let trimmed = &value[4..].trim_ascii_start();
             let ascii_number = std::str::from_utf8(trimmed)?;
             let millis = ascii_number.parse()?;
             return Ok(SetValueExpireRule::ExpiresAtMillis(millis));
         }
-        if value == b"KEEPTTL" {
+        if value.eq_ignore_ascii_case(b"KEEPTTL") {
             return Ok(SetValueExpireRule::KeepTTL);
         }
 
@@ -520,6 +520,14 @@ impl TryFrom<&[u8]> for SetValueExpireRule {
             String::from_utf8_lossy(value).into_owned(),
         )]))
     }
+}
+
+fn start_with_ignore_ascii_case(value: &[u8], needle: &[u8]) -> bool {
+    if value.len() < needle.len() {
+        return false;
+    }
+
+    value[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
 impl TryFrom<&str> for SetValueExpireRule {
@@ -579,19 +587,42 @@ impl From<OverwriteRule> for Value {
     }
 }
 
-pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
+pub fn parse_command(buf: &[u8]) -> (Result<Command<'_>, Error>, usize) {
     let mut linter = Linter::new(buf);
+    let remaining = match parse_array_header(&mut linter) {
+        Ok(remaining) => remaining,
+        Err(err) => return (Err(err), linter.position()),
+    };
+
+    let mut parser = ArrayParser::new(linter, remaining);
+    match parse_command_inner(&mut parser) {
+        Ok(command) => (Ok(command), parser.position()),
+        Err(Error::Resp(resp::Error::Truncated)) => (Err(Error::Resp(resp::Error::Truncated)), parser.position()),
+        Err(err) => {
+            match parser.discard() {
+                Ok(()) => {}
+                Err(err) => return (Err(err.into()), parser.position()),
+            };
+            (Err(err), parser.position())
+        }
+    }
+}
+
+fn parse_array_header(linter: &mut Linter) -> Result<usize, Error> {
     linter.read_byte(ValueType::Array.to_byte())?;
     let remaining = linter.read_length()?;
     linter.read_delimiter()?;
-    let mut parser = ArrayParser::new(linter, remaining);
+    Ok(remaining)
+}
 
+fn parse_command_inner<'a>(parser: &mut ArrayParser<'a>) -> Result<Command<'a>, Error> {
     let name = parser.read_bulk_string()?;
+
     let command = match name {
-        "PING" => Command::Ping(parser.try_bulk_string()?),
-        "ECHO" => Command::Echo(parser.read_bulk_string()?),
-        "GET" => Command::Get(parser.read_bulk_string()?),
-        "SET" => {
+        name if name.eq_ignore_ascii_case("PING") => Command::Ping(parser.try_bulk_string()?),
+        name if name.eq_ignore_ascii_case("ECHO") => Command::Echo(parser.read_bulk_string()?),
+        name if name.eq_ignore_ascii_case("GET") => Command::Get(parser.read_bulk_string()?),
+        name if name.eq_ignore_ascii_case("SET") => {
             let key = parser.read_bulk_string()?;
             let value = parser.read_bulk_string()?;
 
@@ -602,7 +633,7 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
             while let Some(next) = parser.try_bulk_string()? {
                 if let Ok(r) = OverwriteRule::try_from(next) {
                     overwrite_rule = Some(r);
-                } else if next == "GET" {
+                } else if next.eq_ignore_ascii_case("GET") {
                     get = true;
                 } else if let Ok(p) = SetValueExpireRule::try_from(next) {
                     expire_rule = Some(p);
@@ -621,7 +652,7 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
                 expire_rule,
             }
         }
-        "EXPIRE" => {
+        name if name.eq_ignore_ascii_case("EXPIRE") => {
             let key = parser.read_bulk_string()?;
             let seconds = parser.read_bulk_string()?.parse()?;
 
@@ -636,7 +667,7 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
                 expire_rule,
             }
         }
-        "CONFIG" => {
+        name if name.eq_ignore_ascii_case("CONFIG") => {
             let mut params = Vec::with_capacity(parser.remaining());
 
             params.push(parser.read_bulk_string()?);
@@ -647,8 +678,8 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
 
             Command::ConfigGet(params)
         }
-        "CLIENT" => Command::Client,
-        "EXISTS" => {
+        name if name.eq_ignore_ascii_case("CLIENT") => Command::Client,
+        name if name.eq_ignore_ascii_case("EXISTS") => {
             let mut keys = Vec::with_capacity(parser.remaining());
 
             keys.push(parser.read_bulk_string()?);
@@ -659,7 +690,7 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
 
             Command::Exists(keys)
         }
-        "DELETE" => {
+        name if name.eq_ignore_ascii_case("DELETE") => {
             let mut keys = Vec::with_capacity(parser.remaining());
 
             keys.push(parser.read_bulk_string()?);
@@ -670,25 +701,25 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
 
             Command::Delete(keys)
         }
-        "INCR" => Command::Increment(parser.read_bulk_string()?),
-        "INCRBY" => {
+        name if name.eq_ignore_ascii_case("INCR") => Command::Increment(parser.read_bulk_string()?),
+        name if name.eq_ignore_ascii_case("INCRBY") => {
             let key = parser.read_bulk_string()?;
             let by = parser.read_bulk_string()?.parse()?;
             Command::IncrementBy(key, by)
         }
-        "DECR" => Command::Decrement(parser.read_bulk_string()?),
-        "DECRBY" => {
+        name if name.eq_ignore_ascii_case("DECR") => Command::Decrement(parser.read_bulk_string()?),
+        name if name.eq_ignore_ascii_case("DECRBY") => {
             let key = parser.read_bulk_string()?;
             let by = parser.read_bulk_string()?.parse()?;
             Command::DecrementBy(key, by)
         }
-        "LRANGE" => {
+        name if name.eq_ignore_ascii_case("LRANGE") => {
             let key = parser.read_bulk_string()?;
             let start = parser.read_bulk_string()?.parse()?;
             let end = parser.read_bulk_string()?.parse()?;
             Command::ListRange(key, start, end)
         }
-        "LPUSH" => {
+        name if name.eq_ignore_ascii_case("LPUSH") => {
             let key = parser.read_bulk_string()?;
             let mut values = Vec::with_capacity(parser.remaining());
 
@@ -699,7 +730,7 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
             }
             Command::LeftPush(key, values)
         }
-        "RPUSH" => {
+        name if name.eq_ignore_ascii_case("RPUSH") => {
             let key = parser.read_bulk_string()?;
             let mut values = Vec::with_capacity(parser.remaining());
 
@@ -710,7 +741,7 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
             }
             Command::RightPush(key, values)
         }
-        "SUBSCRIBE" => {
+        name if name.eq_ignore_ascii_case("SUBSCRIBE") => {
             let mut values = Vec::with_capacity(parser.remaining());
 
             values.push(parser.read_bulk_string()?);
@@ -720,7 +751,7 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
             }
             Command::Subscribe(values)
         }
-        "UNSUBSCRIBE" => {
+        name if name.eq_ignore_ascii_case("UNSUBSCRIBE") => {
             let mut values = Vec::with_capacity(parser.remaining());
 
             values.push(parser.read_bulk_string()?);
@@ -730,14 +761,14 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
             }
             Command::Subscribe(values)
         }
-        "PUBLISH" => {
+        name if name.eq_ignore_ascii_case("PUBLISH") => {
             let channel = parser.read_bulk_string()?;
             let message = parser.read_bulk_string()?;
             Command::Publish { channel, message }
         }
-        "SAVE" => Command::Save,
-        "BGSAVE" => {
-            let is_scheduled = match parser.try_simple_string()? {
+        name if name.eq_ignore_ascii_case("SAVE") => Command::Save,
+        name if name.eq_ignore_ascii_case("BGSAVE") => {
+            let is_scheduled = match parser.try_bulk_string()? {
                 Some("SCHEDULE") => true,
                 Some(other) => {
                     return Err(Error::UnknownArguments(vec![Value::BulkString(
@@ -749,7 +780,7 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
 
             Command::BackgroundSave(is_scheduled)
         }
-        "LASTSAVE" => Command::LastSave,
+        name if name.eq_ignore_ascii_case("LASTSAVE") => Command::LastSave,
         _ => return Err(Error::UnknownCommand(name.to_owned())),
     };
 
@@ -757,7 +788,7 @@ pub fn parse_command(buf: &[u8]) -> Result<(Command<'_>, usize), Error> {
         return Err(Error::UnexpectedEnd);
     }
 
-    Ok((command, parser.position()))
+    Ok(command)
 }
 
 mod tests {
@@ -767,7 +798,7 @@ mod tests {
     fn parse_ping() -> Result<(), Box<dyn error::Error>> {
         let name = "PING".to_owned();
         let resp = ValOrRef::Val(Value::Array(vec![Value::BulkString(name)])).to_bytes();
-        let (command, _) = parse_command(&resp)?;
+        let command = parse_command(&resp).0?;
         assert_eq!(Command::Ping(None), command);
         Ok(())
     }
@@ -781,7 +812,7 @@ mod tests {
             Value::BulkString(arg.clone()),
         ])
         .to_bytes();
-        let (command, _) = parse_command(&resp)?;
+        let command = parse_command(&resp).0?;
         assert_eq!(Command::Echo(&arg), command);
         Ok(())
     }
@@ -795,8 +826,9 @@ mod tests {
             Value::BulkString("XX".to_owned()),
             Value::BulkString("GET".to_owned()),
             Value::BulkString("EX 10".to_owned()),
-        ]).to_bytes();
-        let (command,_) = parse_command(&resp)?;
+        ])
+        .to_bytes();
+        let command = parse_command(&resp).0?;
         assert_eq!(
             Command::Set {
                 key: "key",
@@ -819,8 +851,9 @@ mod tests {
             Reference::BulkString("XX"),
             Reference::BulkString("GET"),
             Reference::BulkString("EX 10"),
-        ]).to_bytes();
-        let (command, _) = parse_command(&resp)?;
+        ])
+        .to_bytes();
+        let command = parse_command(&resp).0?;
         assert_eq!(
             Command::Set {
                 key: "key",
@@ -840,8 +873,9 @@ mod tests {
             Value::BulkString("SET".to_owned()),
             Value::BulkString("key".to_owned()),
             Value::BulkString("value".to_owned()),
-        ]).to_bytes();
-        let (command, _) = parse_command(&resp)?;
+        ])
+        .to_bytes();
+        let command = parse_command(&resp).0?;
         assert_eq!(
             Command::Set {
                 key: "key",

@@ -72,6 +72,10 @@ impl Client {
     ) -> Result<Vec<Value>, resp::Error> {
         println!("Sending command batch to server {:?}", commands);
         let bytes: Vec<u8> = commands.into_iter().flat_map(Vec::from).collect();
+        self.send_raw(bytes).await
+    }
+
+    pub async fn send_raw(&mut self, bytes: Vec<u8>) -> Result<Vec<Value>, resp::Error> {
         let bytes = bytes.slice(..);
 
         let start = Instant::now();
