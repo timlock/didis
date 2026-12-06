@@ -1,14 +1,14 @@
-use crate::async_io::AsyncWrite;
+use crate::async_io::WriteAsync;
 use crate::async_io::slice::{AsSlice, Slice};
 use std::io;
 
-pub struct BufWriter<T: AsyncWrite> {
+pub struct BufWriter<T: WriteAsync> {
     buf: Option<Vec<u8>>,
     writer: T,
     b: Vec<u8>,
 }
 
-impl<T: AsyncWrite> BufWriter<T> {
+impl<T: WriteAsync> BufWriter<T> {
     pub fn new(writer: T) -> BufWriter<T> {
         BufWriter {
             buf: Some(Vec::with_capacity(8 * 1024)),
@@ -22,7 +22,7 @@ impl<T: AsyncWrite> BufWriter<T> {
         }
 
         let slice = self.buf.take().unwrap().slice(..);
-        let (result, slice) = self.writer.async_write_all(slice).await;
+        let (result, slice) = self.writer.write_all_async(slice).await;
         result?;
         let mut buf = slice.into_inner();
         buf.clear();
@@ -83,8 +83,8 @@ impl<T: AsyncWrite> BufWriter<T> {
     }
 }
 
-impl<T: AsyncWrite> AsyncWrite for BufWriter<T> {
-    async fn async_write(&mut self, buf: Slice) -> (io::Result<usize>, Slice) {
+impl<T: WriteAsync> WriteAsync for BufWriter<T> {
+    async fn write_async(&mut self, buf: Slice) -> (io::Result<usize>, Slice) {
         if self.remaining_space() > buf.len() {
             self.write_to_buf(buf.as_ref());
             return (Ok(buf.len()), buf);
@@ -95,7 +95,7 @@ impl<T: AsyncWrite> AsyncWrite for BufWriter<T> {
         }
 
         if self.remaining_space() < buf.len() {
-            let (result, buf) = self.writer.async_write_all(buf).await;
+            let (result, buf) = self.writer.write_all_async(buf).await;
             let result = match result {
                 Ok(()) => Ok(buf.len()),
                 Err(err) => Err(err),

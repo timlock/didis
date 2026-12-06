@@ -3,6 +3,7 @@ mod linux;
 
 #[cfg(target_os = "linux")]
 pub use crate::async_io::driver::linux::*;
+use std::fs::File;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -40,6 +41,7 @@ impl Driver {
     ) -> TaskHandle<(io::Result<usize>, Slice)> {
         self.inner.send(socket, slice)
     }
+
     pub fn receive(
         &mut self,
         socket: TcpStream,
@@ -47,6 +49,19 @@ impl Driver {
     ) -> TaskHandle<(io::Result<usize>, SliceMut)> {
         self.inner.receive(socket, buffer)
     }
+
+    pub fn write(&mut self, file: File, slice: Slice) -> TaskHandle<(io::Result<usize>, Slice)> {
+        self.inner.write(file, slice)
+    }
+
+    pub fn read(
+        &mut self,
+        file: File,
+        buffer: SliceMut,
+    ) -> TaskHandle<(io::Result<usize>, SliceMut)> {
+        self.inner.read(file, buffer)
+    }
+
     pub fn poll(&mut self) -> io::Result<()> {
         let completions = self.inner.poll()?;
         for completion in completions {
@@ -68,16 +83,22 @@ impl Driver {
 
 pub trait DriverOS {
     fn accept(&mut self, listener: TcpListener) -> TaskHandle<io::Result<(TcpStream, SocketAddr)>>;
-    fn send(&mut self, socket: TcpStream, buffer: Slice) -> TaskHandle<(io::Result<usize>, Slice)>;
+    fn send(&mut self, socket: TcpStream, slice: Slice) -> TaskHandle<(io::Result<usize>, Slice)>;
     fn receive(
         &mut self,
         socket: TcpStream,
-        buffer: SliceMut,
+        slice_mut: SliceMut,
     ) -> TaskHandle<(io::Result<usize>, SliceMut)>;
-    fn poll(&mut self) -> io::Result<Vec<Completion>>;
-    fn poll_timeout(&mut self, duration: Duration) -> io::Result<Vec<Completion>>;
+
+    fn write(&mut self, file: File, slice: Slice) -> TaskHandle<(io::Result<usize>, Slice)>;
+
+    fn read(&mut self, file: File, slice_mut: SliceMut) -> TaskHandle<(io::Result<usize>, SliceMut)>;
+
+    fn poll(&mut self) -> io::Result<impl Iterator<Item = Completion>>;
+    fn poll_timeout(&mut self, duration: Duration) -> io::Result<impl Iterator<Item = Completion>>;
 }
 
+#[derive(Debug)]
 pub enum Completion {
     Accept(
         io::Result<(TcpStream, SocketAddr)>,
@@ -89,6 +110,16 @@ pub enum Completion {
         TaskHandle<(io::Result<usize>, Slice)>,
     ),
     Receive(
+        SliceMut,
+        io::Result<usize>,
+        TaskHandle<(io::Result<usize>, SliceMut)>,
+    ),
+    Write(
+        Slice,
+        io::Result<usize>,
+        TaskHandle<(io::Result<usize>, Slice)>,
+    ),
+    Read(
         SliceMut,
         io::Result<usize>,
         TaskHandle<(io::Result<usize>, SliceMut)>,
@@ -110,6 +141,14 @@ impl Completion {
                 handle.result.lock().unwrap().replace((len, buf));
                 handle.waker.lock().unwrap().as_ref().unwrap().wake_by_ref();
             }
+            Completion::Write(slice, len, handle) => {
+                handle.result.lock().unwrap().replace((len, slice));
+                handle.waker.lock().unwrap().as_ref().unwrap().wake_by_ref();
+            }
+            Completion::Read(slice_mut, len, handle) => {
+                handle.result.lock().unwrap().replace((len, slice_mut));
+                handle.waker.lock().unwrap().as_ref().unwrap().wake_by_ref();
+            }
         }
     }
 }
@@ -122,11 +161,23 @@ enum Task {
         SliceMut,
         TaskHandle<(io::Result<usize>, SliceMut)>,
     ),
+    Write(File, Slice, TaskHandle<(io::Result<usize>, Slice)>),
+    Read(File, SliceMut, TaskHandle<(io::Result<usize>, SliceMut)>),
 }
 
+#[derive(Debug)]
 pub struct TaskHandle<T> {
     result: Arc<Mutex<Option<T>>>,
     waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl<T> Default for TaskHandle<T> {
+    fn default() -> Self {
+        TaskHandle {
+            result: Arc::new(Mutex::new(None)),
+            waker: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 impl<T> Clone for TaskHandle<T> {
@@ -165,11 +216,12 @@ mod tests {
     use super::*;
     use crate::async_io::slice::AsSlice;
     use crate::async_io::slice::AsSliceMut;
+    use crate::temp_dir::TempDir;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::str::FromStr;
     use std::time::Duration;
-    use std::{error, thread};
+    use std::{env, error, thread};
 
     #[test]
     fn accept() -> Result<(), Box<dyn error::Error>> {
@@ -191,7 +243,7 @@ mod tests {
 
         handler.join().unwrap();
 
-        let results = io.poll()?;
+        let results = io.poll()?.collect::<Vec<_>>();
         assert_eq!(1, results.len());
 
         Ok(())
@@ -222,7 +274,7 @@ mod tests {
             assert_eq!(sent, received.as_slice());
         });
 
-        let mut results = io.poll_timeout(Duration::from_secs(1))?;
+        let mut results = io.poll_timeout(Duration::from_secs(1))?.collect::<Vec<_>>();
         assert_eq!(1, results.len());
         let (socket, _) = match results.remove(0) {
             Completion::Accept(stream, _) => stream?,
@@ -232,7 +284,7 @@ mod tests {
 
         let buf = Box::new([0u8; 1024]);
         io.receive(socket.try_clone()?, buf.slice_mut(..));
-        results = io.poll_timeout(Duration::from_secs(1))?;
+        results = io.poll_timeout(Duration::from_secs(1))?.collect::<Vec<_>>();
         let (buf, len) = match results.remove(0) {
             Completion::Receive(buf, len, _) => (buf, len?),
             _ => return Err("Should be accept".into()),
@@ -244,7 +296,7 @@ mod tests {
         let mut buf = Box::new([0u8; 1024]);
         buf[..5].copy_from_slice(b"hello");
         io.send(socket.try_clone()?, buf.slice(..5));
-        results = io.poll_timeout(Duration::from_secs(1))?;
+        results = io.poll_timeout(Duration::from_secs(1))?.collect::<Vec<_>>();
         let (_, len) = match results.remove(0) {
             Completion::Send(buf, len, _) => (buf, len?),
             _ => return Err("Should be accept".into()),
@@ -253,6 +305,42 @@ mod tests {
 
         handler.join().unwrap();
 
+        Ok(())
+    }
+
+    #[test]
+    fn read_write() -> Result<(), Box<dyn error::Error>> {
+        let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
+        let file = File::create_new(temp_dir.path().join("file"))?;
+
+        let content = b"hello file";
+
+        let mut io = IO::new(8)?;
+        io.write(file.try_clone()?, content.to_vec().slice(..));
+
+        let mut results = io.poll_timeout(Duration::from_secs(1))?.collect::<Vec<_>>();
+        assert_eq!(1, results.len());
+        match results.remove(0) {
+            Completion::Write(slice, result, _) => {
+                assert_eq!(content.len(), result?);
+            }
+            other => return Err(format!("Exepcted Write got {:?}", other).into()),
+        }
+
+        let file = File::open(temp_dir.path().join("file"))?;
+
+        io.read(file.try_clone()?, vec![0u8; content.len()].slice_mut(..));
+        let mut results = io
+            .poll_timeout(Duration::from_secs(10))?
+            .collect::<Vec<_>>();
+        assert_eq!(1, results.len());
+        match results.remove(0) {
+            Completion::Read(slice_mut, result, _) => {
+                assert_eq!(content.len(), result?);
+                assert_eq!(content, slice_mut.into_inner().as_slice());
+            }
+            other => return Err(format!("Exepcted Write got {:?}", other).into()),
+        }
         Ok(())
     }
 }

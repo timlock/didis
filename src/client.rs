@@ -1,5 +1,5 @@
 use crate::async_io::slice::{AsSlice, AsSliceMut};
-use crate::async_io::{AsyncRead, AsyncWrite};
+use crate::async_io::{ReadAsync, WriteAsync};
 use crate::command::Command;
 use crate::resp;
 use crate::resp::Value;
@@ -31,7 +31,7 @@ impl Client {
 
         let start = Instant::now();
 
-        let (result, _) = self.tcp_stream.async_write_all(bytes.slice(..)).await;
+        let (result, _) = self.tcp_stream.write_all_async(bytes.slice(..)).await;
         result?;
 
         let mut values = self.receive().await?;
@@ -50,7 +50,7 @@ impl Client {
         let mut buf = Box::new([0u8; 4096]).slice_mut(..);
         let mut values = Vec::new();
         loop {
-            let (n, b) = self.tcp_stream.async_read(buf).await;
+            let (n, b) = self.tcp_stream.read_async(buf).await;
             let n = n?;
             buf = b;
             let parsed = self.resp_parser.parse_all(&buf[..n])?;
@@ -80,7 +80,7 @@ impl Client {
 
         let start = Instant::now();
 
-        let (result, _) = self.tcp_stream.async_write_all(bytes.slice(..)).await;
+        let (result, _) = self.tcp_stream.write_all_async(bytes.slice(..)).await;
         result?;
 
         let values = self.receive().await?;

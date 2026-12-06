@@ -5,13 +5,13 @@ use crate::async_io::select::{
     SelectResult, SelectTripleResult, select_triple, select_without_drop,
 };
 use crate::async_io::slice::{AsSlice, AsSliceMut, SliceMut};
-use crate::async_io::{AsyncAccept, AsyncRead, AsyncWrite};
+use crate::async_io::{AcceptAsync, ReadAsync, WriteAsync};
 use crate::command::Error;
 use crate::controller::Controller;
 use crate::pubsub::Message;
 use crate::resp::{Serializer, ValOrRef, Value};
 use crate::{command, dictionary, resp};
-use log::{error, info, trace, warn};
+use log::{debug, error, info, trace, warn};
 use std::io::Cursor;
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{RecvError, SendError};
@@ -89,7 +89,7 @@ impl Server {
 
         loop {
             match select_triple(
-                listener.async_accept(),
+                listener.accept_async(),
                 self.stop_receiver.recv(),
                 pub_sub_receiver.recv(),
             )
@@ -119,7 +119,7 @@ impl Server {
                                 info!("Closed connection {:?}", address);
                             }
                             Err(err) => {
-                                warn!("Connection closed due to error {err}");
+                                info!("Connection closed due to error {err}");
                             }
                         }
                     });
@@ -234,12 +234,12 @@ impl CommandHandler {
 
                 let response_value = match result {
                     (Ok(command), position) => {
-                        info!("Received command: {}", command);
+                        debug!("Received command: {}", command);
                         remaining_input = &remaining_input[position..];
 
                         match self.controller.handle_command(sender_id, command) {
                             Ok(Some(response_value)) => {
-                                info!("Generated response {response_value}",);
+                                debug!("Generated response {response_value}",);
                                 Some(response_value)
                             }
                             Ok(None) => None,
@@ -341,7 +341,7 @@ impl ConnectionHandler {
     async fn serve(&mut self) -> io::Result<()> {
         let buffer_in = acquire_buffer();
 
-        let mut receive_fut = self.stream.async_read(buffer_in.slice_mut(..));
+        let mut receive_fut = self.stream.read_async(buffer_in.slice_mut(..));
         let mut pub_sub_fut = self.receiver.recv();
 
         loop {
@@ -352,7 +352,7 @@ impl ConnectionHandler {
                         return io::Result::Ok(());
                     }
 
-                    info!(
+                    debug!(
                         "Received {:?} bytes from client {}",
                         str::from_utf8(&slice_mut.as_ref()[..received]).unwrap(),
                         self.client_id
@@ -363,7 +363,7 @@ impl ConnectionHandler {
                         .unwrap();
 
                     let buffer_in = acquire_buffer();
-                    receive_fut = self.stream.async_read(buffer_in.slice_mut(..));
+                    receive_fut = self.stream.read_async(buffer_in.slice_mut(..));
                     pub_sub_fut = pending_fut;
                 }
                 SelectResult::B((slice_mut, pending_fut)) => {
@@ -377,14 +377,14 @@ impl ConnectionHandler {
                             continue;
                         }
                     };
-                    info!(
+                    debug!(
                         "Writing {} bytes to client {}",
                         slice_mut.len(),
                         self.client_id
                     );
 
                     let (result, slice) =
-                        self.buf_writer.async_write_all(slice_mut.slice(..)).await;
+                        self.buf_writer.write_all_async(slice_mut.slice(..)).await;
                     result?;
                     self.buf_writer.flush().await?;
 

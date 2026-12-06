@@ -10,22 +10,23 @@ pub mod runtime;
 pub mod slice;
 pub mod select;
 pub mod mutex;
+pub mod fs;
 
-pub trait AsyncAccept {
-    fn async_accept(&self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>>;
+pub trait AcceptAsync {
+    fn accept_async(&self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>>;
 }
 
-pub trait AsyncRead {
-    fn async_read(&self, buf: SliceMut) -> impl Future<Output = (io::Result<usize>, SliceMut)>;
+pub trait ReadAsync {
+    fn read_async(&self, buf: SliceMut) -> impl Future<Output = (io::Result<usize>, SliceMut)>;
 }
 
-pub trait AsyncWrite {
-    fn async_write(&mut self, buf: Slice) -> impl Future<Output = (io::Result<usize>, Slice)>;
+pub trait WriteAsync {
+    fn write_async(&mut self, buf: Slice) -> impl Future<Output = (io::Result<usize>, Slice)>;
 
-    fn async_write_all(&mut self, mut buf: Slice) -> impl Future<Output = (io::Result<()>, Slice)> {
+    fn write_all_async(&mut self, mut buf: Slice) -> impl Future<Output = (io::Result<()>, Slice)> {
         async move {
             while !buf.is_empty() {
-                let (result, b) = self.async_write(buf).await;
+                let (result, b) = self.write_async(buf).await;
                 buf = b;
                 match result {
                     Ok(0) => {

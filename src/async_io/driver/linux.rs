@@ -8,6 +8,7 @@ include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 use crate::async_io::driver::{Completion, DriverOS, Task, TaskHandle};
 use crate::async_io::slice::{Slice, SliceMut};
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io;
 use std::mem::zeroed;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -36,26 +37,47 @@ impl From<&io_uring_cqe> for Completion {
                     Err(err) => Completion::Accept(Err(err), task_handle),
                 }
             }
-            Task::Receive(_, received, task_handle) => {
+            Task::Receive(_, slice_mut, task_handle) => {
                 if cqe.res < 0 {
                     return Completion::Receive(
-                        received,
+                        slice_mut,
                         Err(io::Error::from_raw_os_error(-cqe.res)),
                         task_handle,
                     );
                 }
-                Completion::Receive(received, Ok(cqe.res as _), task_handle)
+                Completion::Receive(slice_mut, Ok(cqe.res as _), task_handle)
             }
-            Task::Send(_, sent, task_handle) => {
+            Task::Send(_, slice, task_handle) => {
                 if cqe.res < 0 {
                     return Completion::Send(
-                        sent,
+                        slice,
                         Err(io::Error::from_raw_os_error(-cqe.res)),
                         task_handle,
                     );
                 }
 
-                Completion::Send(sent, Ok(cqe.res as _), task_handle)
+                Completion::Send(slice, Ok(cqe.res as _), task_handle)
+            }
+            Task::Write(_, slice, task_handle) => {
+                if cqe.res < 0 {
+                    return Completion::Write(
+                        slice,
+                        Err(io::Error::from_raw_os_error(-cqe.res)),
+                        task_handle,
+                    );
+                }
+
+                Completion::Write(slice, Ok(cqe.res as _), task_handle)
+            }
+            Task::Read(_, slice_mut, task_handle) => {
+                if cqe.res < 0 {
+                    return Completion::Read(
+                        slice_mut,
+                        Err(io::Error::from_raw_os_error(-cqe.res)),
+                        task_handle,
+                    );
+                }
+                Completion::Read(slice_mut, Ok(cqe.res as _), task_handle)
             }
         }
     }
@@ -126,11 +148,7 @@ impl IO {
 
 impl DriverOS for IO {
     fn accept(&mut self, listener: TcpListener) -> TaskHandle<io::Result<(TcpStream, SocketAddr)>> {
-        let handle = TaskHandle {
-            result: Arc::new(Mutex::new(None)),
-            waker: Arc::new(Mutex::new(None)),
-        };
-
+        let handle = TaskHandle::default();
         let sqe = unsafe { io_uring_get_sqe(&mut self.ring) };
         if sqe.is_null() {
             self.pending
@@ -150,11 +168,7 @@ impl DriverOS for IO {
     }
 
     fn send(&mut self, socket: TcpStream, slice: Slice) -> TaskHandle<(io::Result<usize>, Slice)> {
-        let handle = TaskHandle {
-            result: Arc::new(Mutex::new(None)),
-            waker: Arc::new(Mutex::new(None)),
-        };
-
+        let handle = TaskHandle::default();
         let sqe = unsafe { io_uring_get_sqe(&mut self.ring) };
         if sqe.is_null() {
             self.pending
@@ -180,11 +194,7 @@ impl DriverOS for IO {
         socket: TcpStream,
         mut slice_mut: SliceMut,
     ) -> TaskHandle<(io::Result<usize>, SliceMut)> {
-        let handle = TaskHandle {
-            result: Arc::new(Mutex::new(None)),
-            waker: Arc::new(Mutex::new(None)),
-        };
-
+        let handle = TaskHandle::default();
         let sqe = unsafe { io_uring_get_sqe(&mut self.ring) };
         if sqe.is_null() {
             self.pending
@@ -203,6 +213,14 @@ impl DriverOS for IO {
         }
 
         handle
+    }
+
+    fn write(&mut self, file: File, slice: Slice) -> TaskHandle<(io::Result<usize>, Slice)> {
+        todo!()
+    }
+
+    fn read(&mut self, file: File, slice_mut: SliceMut) -> TaskHandle<(io::Result<usize>, SliceMut)> {
+        todo!()
     }
 
     fn poll(&mut self) -> io::Result<Vec<Completion>> {

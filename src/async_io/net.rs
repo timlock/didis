@@ -1,12 +1,12 @@
 use crate::async_io::runtime::CURRENT;
 use crate::async_io::slice::{Slice, SliceMut};
-use crate::async_io::{AsyncAccept, AsyncRead, AsyncWrite};
+use crate::async_io::{AcceptAsync, ReadAsync, WriteAsync};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 
 
-impl AsyncAccept for TcpListener {
-    fn async_accept(&self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> {
+impl AcceptAsync for TcpListener {
+    fn accept_async(&self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> {
         CURRENT.with_borrow(|ctx| {
             ctx
                 .as_ref()
@@ -19,8 +19,8 @@ impl AsyncAccept for TcpListener {
 }
 
 
-impl AsyncRead for TcpStream {
-    fn async_read(&self, buf: SliceMut) -> impl Future<Output = (io::Result<usize>, SliceMut)> {
+impl ReadAsync for TcpStream {
+    fn read_async(&self, buf: SliceMut) -> impl Future<Output = (io::Result<usize>, SliceMut)> {
         CURRENT.with_borrow(|ctx| {
             ctx
                 .as_ref()
@@ -34,8 +34,8 @@ impl AsyncRead for TcpStream {
 
 
 
-impl AsyncWrite for TcpStream {
-    fn async_write(&mut self, buf: Slice) -> impl Future<Output = (io::Result<(usize)>, Slice)> {
+impl WriteAsync for TcpStream {
+    fn write_async(&mut self, buf: Slice) -> impl Future<Output = (io::Result<(usize)>, Slice)> {
         CURRENT.with_borrow(|ctx| {
             ctx
                 .as_ref()
@@ -64,7 +64,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:8000")?;
             listener.set_nonblocking(true)?;
 
-            let handle = listener.async_accept();
+            let handle = listener.accept_async();
 
             let task_handle = spawn(async {
                 let address = SocketAddr::from_str("127.0.0.1:8000").unwrap();
@@ -84,7 +84,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:8001")?;
             listener.set_nonblocking(true)?;
 
-            let handle = listener.async_accept();
+            let handle = listener.accept_async();
 
             spawn(async {
                 eprintln!("Connect to server");
@@ -95,13 +95,13 @@ mod tests {
                 eprintln!("Sending hello to server");
                 let sent = b"hello";
                 let (len, buf) = socket
-                    .async_write(sent.to_vec().slice(..sent.len()))
+                    .write_async(sent.to_vec().slice(..sent.len()))
                     .await;
                 assert_eq!(sent.len(), len.unwrap());
 
                 eprintln!("Waiting for response from server");
                 let received = Box::new([0u8; 5]);
-                let (len, received) = socket.async_read(received.slice_mut(..)).await;
+                let (len, received) = socket.read_async(received.slice_mut(..)).await;
                 assert_eq!(sent.len(), len.unwrap());
 
                 eprintln!("Received {:?} from server", received);
@@ -112,7 +112,7 @@ mod tests {
             eprintln!("Client connected");
 
             let buf = Box::new([0u8; 1024]);
-            let (len, buf) = stream.async_read(buf.slice_mut(..)).await;
+            let (len, buf) = stream.read_async(buf.slice_mut(..)).await;
             let len = len?;
             eprintln!("Received {len} bytes from client");
             assert_eq!(5, len);
@@ -120,7 +120,7 @@ mod tests {
 
             let mut buf = Box::new([0u8; 1024]);
             buf[..5].copy_from_slice(b"hello");
-            let (sent, buf) = stream.async_write(buf.slice(..5)).await;
+            let (sent, buf) = stream.write_async(buf.slice(..5)).await;
             eprintln!("Sent {} bytes to client", sent?);
             Ok(())
         })
