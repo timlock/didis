@@ -1,4 +1,4 @@
-use crate::async_io::driver::{Completion, DriverOS, Task, TaskHandle};
+use crate::async_io::driver::{Completion, DriverOS, Operation, OperationHandle};
 use crate::async_io::slice::{Slice, SliceMut};
 use libc::{
     EVFILT_READ, EVFILT_WRITE,
@@ -16,26 +16,26 @@ use std::os::fd::AsRawFd;
 use std::os::raw::c_int;
 use std::time::Duration;
 
-impl From<Task> for Completion {
-    fn from(value: Task) -> Self {
+impl From<Operation> for Completion {
+    fn from(value: Operation) -> Self {
         match value {
-            Task::Accept(socket, handle) => {
+            Operation::Accept(socket, handle) => {
                 let result = socket.accept();
                 Completion::Accept(result, handle)
             }
-            Task::Receive(mut socket, mut buf, handle) => {
+            Operation::Receive(mut socket, mut buf, handle) => {
                 let n = socket.read(buf.as_mut());
                 Completion::Receive(buf, n, handle)
             }
-            Task::Send(mut socket, buf, handle) => {
+            Operation::Send(mut socket, buf, handle) => {
                 let n = socket.write(&buf[..]);
                 Completion::Send(buf, n, handle)
             }
-            Task::Write(mut file, slice, handle) => {
+            Operation::Write(mut file, slice, handle) => {
                 let n = file.write(slice.as_ref());
                 Completion::Write(slice, n, handle)
             }
-            Task::Read(mut file, mut slice_mut, handle) => {
+            Operation::Read(mut file, mut slice_mut, handle) => {
                 let n = file.read(slice_mut.as_mut());
                 Completion::Read(slice_mut, n, handle)
             }
@@ -102,10 +102,10 @@ impl IO {
 }
 
 impl DriverOS for IO {
-    fn accept(&mut self, socket: TcpListener) -> TaskHandle<io::Result<(TcpStream, SocketAddr)>> {
-        let handle = TaskHandle::default();
+    fn accept(&mut self, socket: TcpListener) -> OperationHandle<io::Result<(TcpStream, SocketAddr)>> {
+        let handle = OperationHandle::default();
         let fd = socket.as_raw_fd();
-        let task_ptr = Box::into_raw(Box::new(Task::Accept(socket, handle.clone())));
+        let operation_ptr = Box::into_raw(Box::new(Operation::Accept(socket, handle.clone())));
 
         let event = kevent {
             ident: fd as usize,
@@ -113,17 +113,17 @@ impl DriverOS for IO {
             flags: EV_ADD | EV_CLEAR | EV_ONESHOT,
             fflags: 0,
             data: 0,
-            udata: task_ptr as *mut c_void,
+            udata: operation_ptr as *mut c_void,
         };
 
         self.pending.push_back(event);
         handle
     }
 
-    fn send(&mut self, socket: TcpStream, buffer: Slice) -> TaskHandle<(io::Result<usize>, Slice)> {
-        let handle = TaskHandle::default();
+    fn send(&mut self, socket: TcpStream, buffer: Slice) -> OperationHandle<(io::Result<usize>, Slice)> {
+        let handle = OperationHandle::default();
         let fd = socket.as_raw_fd();
-        let task_ptr = Box::into_raw(Box::new(Task::Send(socket, buffer, handle.clone())));
+        let operation_ptr = Box::into_raw(Box::new(Operation::Send(socket, buffer, handle.clone())));
 
         let event = kevent {
             ident: fd as usize,
@@ -131,7 +131,7 @@ impl DriverOS for IO {
             flags: EV_ADD | EV_CLEAR | EV_ONESHOT,
             fflags: 0,
             data: 0,
-            udata: task_ptr as *mut c_void,
+            udata: operation_ptr as *mut c_void,
         };
 
         self.pending.push_back(event);
@@ -142,10 +142,10 @@ impl DriverOS for IO {
         &mut self,
         socket: TcpStream,
         buffer: SliceMut,
-    ) -> TaskHandle<(io::Result<usize>, SliceMut)> {
-        let handle = TaskHandle::default();
+    ) -> OperationHandle<(io::Result<usize>, SliceMut)> {
+        let handle = OperationHandle::default();
         let fd = socket.as_raw_fd();
-        let task_ptr = Box::into_raw(Box::new(Task::Receive(socket, buffer, handle.clone())));
+        let operation_ptr = Box::into_raw(Box::new(Operation::Receive(socket, buffer, handle.clone())));
 
         let event = kevent {
             ident: fd as usize,
@@ -153,17 +153,17 @@ impl DriverOS for IO {
             flags: EV_ADD | EV_CLEAR | EV_ONESHOT,
             fflags: 0,
             data: 0,
-            udata: task_ptr as *mut c_void,
+            udata: operation_ptr as *mut c_void,
         };
 
         self.pending.push_back(event);
         handle.clone()
     }
 
-    fn write(&mut self, file: File, buffer: Slice) -> TaskHandle<(io::Result<usize>, Slice)> {
-        let handle = TaskHandle::default();
+    fn write(&mut self, file: File, buffer: Slice) -> OperationHandle<(io::Result<usize>, Slice)> {
+        let handle = OperationHandle::default();
         let fd = file.as_raw_fd();
-        let task_ptr = Box::into_raw(Box::new(Task::Write(file, buffer, handle.clone())));
+        let operation_ptr = Box::into_raw(Box::new(Operation::Write(file, buffer, handle.clone())));
 
         let event = kevent {
             ident: fd as usize,
@@ -171,17 +171,17 @@ impl DriverOS for IO {
             flags: EV_ADD | EV_CLEAR | EV_ONESHOT,
             fflags: 0,
             data: 0,
-            udata: task_ptr as *mut c_void,
+            udata: operation_ptr as *mut c_void,
         };
 
         self.pending.push_back(event);
         handle
     }
 
-    fn read(&mut self, file: File, buffer: SliceMut) -> TaskHandle<(io::Result<usize>, SliceMut)> {
-        let handle = TaskHandle::default();
+    fn read(&mut self, file: File, buffer: SliceMut) -> OperationHandle<(io::Result<usize>, SliceMut)> {
+        let handle = OperationHandle::default();
         let fd = file.as_raw_fd();
-        let task_ptr = Box::into_raw(Box::new(Task::Read(file, buffer, handle.clone())));
+        let operation_ptr = Box::into_raw(Box::new(Operation::Read(file, buffer, handle.clone())));
 
         let event = kevent {
             ident: fd as usize,
@@ -189,7 +189,7 @@ impl DriverOS for IO {
             flags: EV_ADD | EV_CLEAR | EV_ONESHOT,
             fflags: 0,
             data: 0,
-            udata: task_ptr as *mut c_void,
+            udata: operation_ptr as *mut c_void,
         };
 
         self.pending.push_back(event);
@@ -205,9 +205,9 @@ impl DriverOS for IO {
         let completed_events = self.flush(added_events, duration);
 
         let results = self.events[..completed_events].iter().map(|event| {
-            let task_ptr = event.udata as *mut Task;
-            let task = unsafe { Box::from_raw(task_ptr) };
-            Completion::from(*task)
+            let operation_ptr = event.udata as *mut Operation;
+            let operation = unsafe { Box::from_raw(operation_ptr) };
+            Completion::from(*operation)
         });
 
         Ok(results)

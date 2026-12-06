@@ -5,7 +5,6 @@ use std::io;
 pub struct BufWriter<T: WriteAsync> {
     buf: Option<Vec<u8>>,
     writer: T,
-    b: Vec<u8>,
 }
 
 impl<T: WriteAsync> BufWriter<T> {
@@ -13,7 +12,6 @@ impl<T: WriteAsync> BufWriter<T> {
         BufWriter {
             buf: Some(Vec::with_capacity(8 * 1024)),
             writer,
-            b: Vec::new(),
         }
     }
     pub async fn flush(&mut self) -> io::Result<()> {

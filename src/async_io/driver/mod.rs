@@ -31,14 +31,14 @@ impl Driver {
     pub fn accept(
         &mut self,
         listener: TcpListener,
-    ) -> TaskHandle<io::Result<(TcpStream, SocketAddr)>> {
+    ) -> OperationHandle<io::Result<(TcpStream, SocketAddr)>> {
         self.inner.accept(listener)
     }
     pub fn send(
         &mut self,
         socket: TcpStream,
         slice: Slice,
-    ) -> TaskHandle<(io::Result<usize>, Slice)> {
+    ) -> OperationHandle<(io::Result<usize>, Slice)> {
         self.inner.send(socket, slice)
     }
 
@@ -46,11 +46,11 @@ impl Driver {
         &mut self,
         socket: TcpStream,
         buffer: SliceMut,
-    ) -> TaskHandle<(io::Result<usize>, SliceMut)> {
+    ) -> OperationHandle<(io::Result<usize>, SliceMut)> {
         self.inner.receive(socket, buffer)
     }
 
-    pub fn write(&mut self, file: File, slice: Slice) -> TaskHandle<(io::Result<usize>, Slice)> {
+    pub fn write(&mut self, file: File, slice: Slice) -> OperationHandle<(io::Result<usize>, Slice)> {
         self.inner.write(file, slice)
     }
 
@@ -58,7 +58,7 @@ impl Driver {
         &mut self,
         file: File,
         buffer: SliceMut,
-    ) -> TaskHandle<(io::Result<usize>, SliceMut)> {
+    ) -> OperationHandle<(io::Result<usize>, SliceMut)> {
         self.inner.read(file, buffer)
     }
 
@@ -82,17 +82,17 @@ impl Driver {
 }
 
 pub trait DriverOS {
-    fn accept(&mut self, listener: TcpListener) -> TaskHandle<io::Result<(TcpStream, SocketAddr)>>;
-    fn send(&mut self, socket: TcpStream, slice: Slice) -> TaskHandle<(io::Result<usize>, Slice)>;
+    fn accept(&mut self, listener: TcpListener) -> OperationHandle<io::Result<(TcpStream, SocketAddr)>>;
+    fn send(&mut self, socket: TcpStream, slice: Slice) -> OperationHandle<(io::Result<usize>, Slice)>;
     fn receive(
         &mut self,
         socket: TcpStream,
         slice_mut: SliceMut,
-    ) -> TaskHandle<(io::Result<usize>, SliceMut)>;
+    ) -> OperationHandle<(io::Result<usize>, SliceMut)>;
 
-    fn write(&mut self, file: File, slice: Slice) -> TaskHandle<(io::Result<usize>, Slice)>;
+    fn write(&mut self, file: File, slice: Slice) -> OperationHandle<(io::Result<usize>, Slice)>;
 
-    fn read(&mut self, file: File, slice_mut: SliceMut) -> TaskHandle<(io::Result<usize>, SliceMut)>;
+    fn read(&mut self, file: File, slice_mut: SliceMut) -> OperationHandle<(io::Result<usize>, SliceMut)>;
 
     fn poll(&mut self) -> io::Result<impl Iterator<Item = Completion>>;
     fn poll_timeout(&mut self, duration: Duration) -> io::Result<impl Iterator<Item = Completion>>;
@@ -102,27 +102,27 @@ pub trait DriverOS {
 pub enum Completion {
     Accept(
         io::Result<(TcpStream, SocketAddr)>,
-        TaskHandle<io::Result<(TcpStream, SocketAddr)>>,
+        OperationHandle<io::Result<(TcpStream, SocketAddr)>>,
     ),
     Send(
         Slice,
         io::Result<usize>,
-        TaskHandle<(io::Result<usize>, Slice)>,
+        OperationHandle<(io::Result<usize>, Slice)>,
     ),
     Receive(
         SliceMut,
         io::Result<usize>,
-        TaskHandle<(io::Result<usize>, SliceMut)>,
+        OperationHandle<(io::Result<usize>, SliceMut)>,
     ),
     Write(
         Slice,
         io::Result<usize>,
-        TaskHandle<(io::Result<usize>, Slice)>,
+        OperationHandle<(io::Result<usize>, Slice)>,
     ),
     Read(
         SliceMut,
         io::Result<usize>,
-        TaskHandle<(io::Result<usize>, SliceMut)>,
+        OperationHandle<(io::Result<usize>, SliceMut)>,
     ),
 }
 
@@ -153,43 +153,43 @@ impl Completion {
     }
 }
 
-enum Task {
-    Accept(TcpListener, TaskHandle<io::Result<(TcpStream, SocketAddr)>>),
-    Send(TcpStream, Slice, TaskHandle<(io::Result<usize>, Slice)>),
+enum Operation {
+    Accept(TcpListener, OperationHandle<io::Result<(TcpStream, SocketAddr)>>),
+    Send(TcpStream, Slice, OperationHandle<(io::Result<usize>, Slice)>),
     Receive(
         TcpStream,
         SliceMut,
-        TaskHandle<(io::Result<usize>, SliceMut)>,
+        OperationHandle<(io::Result<usize>, SliceMut)>,
     ),
-    Write(File, Slice, TaskHandle<(io::Result<usize>, Slice)>),
-    Read(File, SliceMut, TaskHandle<(io::Result<usize>, SliceMut)>),
+    Write(File, Slice, OperationHandle<(io::Result<usize>, Slice)>),
+    Read(File, SliceMut, OperationHandle<(io::Result<usize>, SliceMut)>),
 }
 
 #[derive(Debug)]
-pub struct TaskHandle<T> {
+pub struct OperationHandle<T> {
     result: Arc<Mutex<Option<T>>>,
     waker: Arc<Mutex<Option<Waker>>>,
 }
 
-impl<T> Default for TaskHandle<T> {
+impl<T> Default for OperationHandle<T> {
     fn default() -> Self {
-        TaskHandle {
+        OperationHandle {
             result: Arc::new(Mutex::new(None)),
             waker: Arc::new(Mutex::new(None)),
         }
     }
 }
 
-impl<T> Clone for TaskHandle<T> {
+impl<T> Clone for OperationHandle<T> {
     fn clone(&self) -> Self {
-        TaskHandle {
+        OperationHandle {
             result: self.result.clone(),
             waker: self.waker.clone(),
         }
     }
 }
 
-impl<T> Future for TaskHandle<T> {
+impl<T> Future for OperationHandle<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {

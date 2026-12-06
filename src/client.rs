@@ -46,6 +46,7 @@ impl Client {
         Ok(response)
     }
 
+    // TODO add timeout or return an async Receiver
     pub async fn receive(&mut self) -> Result<Vec<Value>, resp::Error> {
         let mut buf = Box::new([0u8; 4096]).slice_mut(..);
         let mut values = Vec::new();

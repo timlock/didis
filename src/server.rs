@@ -259,7 +259,7 @@ impl CommandHandler {
                     }
                 };
 
-                info!("Handling command took {:?}", start.elapsed());
+                debug!("Handling command took {:?}", start.elapsed());
 
                 if let Some(response) = response_value {
                     bytes_to_send += match serializer.write(response.as_ref()) {
