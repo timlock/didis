@@ -4,6 +4,7 @@ use log::{error, info, warn};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::pin::{Pin, pin};
+use std::sync::atomic::{ATOMIC_BOOL_INIT, AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
@@ -27,6 +28,7 @@ pub struct Ctx {
 struct Task {
     future: Mutex<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
     executor_channel: Sender<Arc<Task>>,
+    is_completed: AtomicBool,
 }
 impl Task {
     fn poll(self: Arc<Self>) -> Poll<()> {
@@ -35,7 +37,13 @@ impl Task {
 
         let mut task_future = self.future.try_lock().unwrap();
 
-        task_future.as_mut().poll(&mut cx)
+        match task_future.as_mut().poll(&mut cx) {
+            Poll::Ready(()) => {
+                self.is_completed.store(true, Ordering::Relaxed);
+                Poll::Ready(())
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn spawn<F>(future: F, executor_channel: Sender<Arc<Task>>) -> TaskHandle<F::Output>
@@ -60,6 +68,7 @@ impl Task {
                 }
             })),
             executor_channel: executor_channel.clone(),
+            is_completed: AtomicBool::new(false),
         });
 
         match executor_channel.send(task) {
@@ -73,6 +82,10 @@ impl Task {
             receiver: handle_receiver,
             waker: handle_waker,
         }
+    }
+
+    fn is_completed(&self) -> bool {
+        self.is_completed.load(Ordering::Relaxed)
     }
 }
 
@@ -132,7 +145,11 @@ impl Executor {
 
     // TODO limit tasks to poll to prevent io starvation?
     pub fn try_poll(&self) {
-        while let Ok(task) = self.task_queue.try_recv() {
+
+        // tasks can be queued multiple times by the runtime, since a poll() call might finish the task later poll() calls must be prevented
+        while let Ok(task) = self.task_queue.try_recv()
+            && !task.is_completed()
+        {
             let _ = task.poll();
         }
     }
