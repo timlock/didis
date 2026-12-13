@@ -213,7 +213,8 @@ impl<T> Future for OperationHandle<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::assert_matches;
+use super::*;
     use crate::async_io::slice::AsSlice;
     use crate::async_io::slice::AsSliceMut;
     use crate::temp_dir::TempDir;
@@ -332,6 +333,44 @@ mod tests {
         io.read(file.try_clone()?, vec![0u8; content.len()].slice_mut(..));
         let mut results = io
             .poll_timeout(Duration::from_secs(10))?
+            .collect::<Vec<_>>();
+        assert_eq!(1, results.len());
+        match results.remove(0) {
+            Completion::Read(slice_mut, result, _) => {
+                assert_eq!(content.len(), result?);
+                assert_eq!(content, slice_mut.into_inner().as_slice());
+            }
+            other => return Err(format!("Exepcted Write got {:?}", other).into()),
+        }
+        Ok(())
+    }
+
+
+    #[test]
+    fn batch_multiple_operations() -> Result<(), Box<dyn error::Error>> {
+        let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
+        let file = File::create_new(temp_dir.path().join("file"))?;
+
+        let content = b"hello file";
+
+        let mut io = IO::new(8)?;
+        io.write(file.try_clone()?, content.to_vec().slice(..2));
+        io.write(file.try_clone()?, content.to_vec().slice(2..4));
+        io.write(file.try_clone()?, content.to_vec().slice(4..6));
+        io.write(file.try_clone()?, content.to_vec().slice(6..));
+
+        let results = io.poll_timeout(Duration::from_secs(1))?.collect::<Vec<_>>();
+        assert_eq!(4, results.len());
+        assert_matches!(results[0], Completion::Write(..));
+        assert_matches!(results[1], Completion::Write(..));
+        assert_matches!(results[2], Completion::Write(..));
+        assert_matches!(results[3], Completion::Write(..));
+
+        let file = File::open(temp_dir.path().join("file"))?;
+
+        io.read(file.try_clone()?, vec![0u8; content.len()].slice_mut(..));
+        let mut results = io
+            .poll_timeout(Duration::from_secs(1))?
             .collect::<Vec<_>>();
         assert_eq!(1, results.len());
         match results.remove(0) {

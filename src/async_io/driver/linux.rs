@@ -61,7 +61,6 @@ pub struct IO {
     ring: io_uring,
     pending: VecDeque<Operation>,
     cqe_queue: Vec<*mut io_uring_cqe>,
-    queue_depth: usize,
 }
 
 impl IO {
@@ -75,7 +74,6 @@ impl IO {
         Ok(Self {
             ring,
             pending: Default::default(),
-            queue_depth,
             cqe_queue: vec![null_mut(); queue_depth],
         })
     }
@@ -86,6 +84,7 @@ impl IO {
             tv_nsec: duration.subsec_nanos() as _,
         };
 
+        // TODO check https://unixism.net/loti/tutorial/sq_poll.html
         // TODO check if usage of flags IORING_SETUP_SINGLE_ISSUER|IORING_SETUP_DEFER_TASKRUN is possible https://man7.org/linux/man-pages/man3/io_uring_submit_and_wait_timeout.3.html
         let ret = unsafe {
             io_uring_submit_and_wait_timeout(
@@ -105,21 +104,37 @@ impl IO {
             };
         }
 
-        let cqes_iter = self.cqe_queue.iter().filter(|&&cqe| cqe as usize != 0);
+        unsafe {
+            io_uring_peek_batch_cqe(
+                &mut self.ring,
+                self.cqe_queue.as_mut_ptr(),
+                self.cqe_queue.len() as c_uint,
+            )
+        };
 
-        let completions = cqes_iter.map(|cqe| {
-            let result = unsafe { &**cqe };
-            let completion = Completion::from(result);
-            unsafe { io_uring_cqe_seen(&mut self.ring, *cqe) };
-            completion
-        });
+        let completions = self
+            .cqe_queue
+            .iter_mut()
+            .filter(|cqe| **cqe as usize != 0)
+            .map(|cqe| {
+                let result = unsafe { &**cqe };
+                let completion = Completion::from(result);
+
+                unsafe { io_uring_cqe_seen(&mut self.ring, *cqe) };
+                *cqe = null_mut();
+
+                completion
+            });
 
         Ok(completions)
     }
 }
 
 impl DriverOS for IO {
-    fn accept(&mut self, listener: TcpListener) -> OperationHandle<io::Result<(TcpStream, SocketAddr)>> {
+    fn accept(
+        &mut self,
+        listener: TcpListener,
+    ) -> OperationHandle<io::Result<(TcpStream, SocketAddr)>> {
         let fd = listener.as_raw_fd();
         let handle = OperationHandle::default();
         let operation = Operation::Accept(listener, handle.clone());
@@ -140,7 +155,11 @@ impl DriverOS for IO {
         handle
     }
 
-    fn send(&mut self, socket: TcpStream, slice: Slice) -> OperationHandle<(io::Result<usize>, Slice)> {
+    fn send(
+        &mut self,
+        socket: TcpStream,
+        slice: Slice,
+    ) -> OperationHandle<(io::Result<usize>, Slice)> {
         let fd = socket.as_raw_fd();
         let slice_len = slice.len();
         let slice_ptr = slice.as_ptr();
