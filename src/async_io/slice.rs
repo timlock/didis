@@ -23,6 +23,10 @@ impl Slice {
     pub fn into_inner(self) -> Vec<u8> {
         self.buf
     }
+
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
 }
 
 impl Deref for Slice {
@@ -87,12 +91,10 @@ impl AsSlice for Slice {
     }
 }
 
-
-
-impl AsSlice for SliceMut{
+impl AsSlice for SliceMut {
     fn slice(self, range: impl RangeBounds<usize>) -> Slice
     where
-        Self: Sized
+        Self: Sized,
     {
         Slice {
             range: sub_range(range, self.range),
@@ -125,6 +127,10 @@ impl SliceMut {
 
     pub fn into_inner(self) -> Vec<u8> {
         self.buf
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
     }
 }
 

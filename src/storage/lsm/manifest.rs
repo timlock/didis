@@ -19,8 +19,7 @@ pub struct ManifestReader {
 }
 
 impl ManifestReader {
-    pub fn open(path: impl AsRef<Path>) -> io::Result<ManifestReader> {
-        let file = File::open(path)?;
+    pub fn open(file: File) -> io::Result<ManifestReader> {
         Ok(ManifestReader {
             file: BufReader::new(file),
         })

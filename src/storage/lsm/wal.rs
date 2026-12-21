@@ -1,8 +1,12 @@
-use crate::storage::lsm::{Error, Operation, read_operation, write_operation};
+use crate::async_io::buf::{BufReader, BufWriter};
+use crate::async_io::{ReadAsync, SyncFileAsync};
+use crate::storage::lsm::{
+    Error, Operation, read_operation_async, write_operation_async,
+};
 use log::info;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
+use std::io::Seek;
 use std::path::Path;
 
 #[derive(Debug)]
@@ -18,19 +22,15 @@ impl WriteAheadLogReader {
             file: BufReader::new(wal_file),
         })
     }
-}
 
-impl Iterator for WriteAheadLogReader {
-    type Item = Result<Operation, Error>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match peek_byte(&mut self.file) {
+    pub async fn next(&mut self) -> Option<Result<Operation, Error>> {
+        match peek_byte(&mut self.file).await {
             Ok(Some(_)) => {}
             Ok(None) => return None,
             Err(err) => return Some(Err(err.into())),
         }
 
-        Some(read_operation(&mut self.file))
+        Some(read_operation_async(&mut self.file).await)
     }
 }
 
@@ -43,7 +43,6 @@ impl WriteAheadLogWriter {
     pub fn open(wal_path: &Path) -> io::Result<WriteAheadLogWriter> {
         info!("Opening / Creating write ahead log");
         let wal_file = OpenOptions::new()
-            
             .append(true)
             .create(true)
             .open(wal_path)?;
@@ -53,26 +52,29 @@ impl WriteAheadLogWriter {
         })
     }
 
-    pub fn append(&mut self, operation: &Operation) -> io::Result<()> {
-        write_operation(&mut self.file, operation)
+    pub async fn append(&mut self, operation: &Operation) -> io::Result<()> {
+        write_operation_async(&mut self.file, operation).await
     }
 
-    pub fn sync_data(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        self.file.get_ref().sync_data()
+    pub async fn sync_data(&mut self) -> io::Result<()> {
+        self.file.flush().await?;
+        self.file.get_mut().sync_data_async().await
     }
 
-    pub fn truncate(&mut self) -> io::Result<()> {
+    pub async fn truncate(&mut self) -> io::Result<()> {
         self.file.get_mut().set_len(0)?;
-        self.sync_data()?;
+        self.sync_data().await?;
 
         Ok(())
     }
 }
 
-fn peek_byte<R: BufRead + Seek>(source: &mut R) -> io::Result<Option<u8>> {
+async fn peek_byte<R: ReadAsync + Seek>(source: &mut BufReader<R>) -> io::Result<Option<u8>> {
     let mut buf = [0u8];
-    if source.read(&mut buf)? == 0 { return Ok(None) };
+    let result = source.read_buffered_async(&mut buf).await;
+    if result? == 0 {
+        return Ok(None);
+    };
 
     source.seek_relative(-1)?;
 

@@ -1,3 +1,4 @@
+use didis::async_io::runtime::Runtime;
 use didis::logger;
 use didis::storage::lsm::storage::Storage;
 use didis::temp_dir::TempDir;
@@ -55,121 +56,140 @@ impl<'a> TryFrom<&'a str> for Cmd<'a> {
 #[test]
 fn put() -> Result<(), Box<dyn error::Error>> {
     initialize();
-    let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
-    let mut storage = Storage::new(temp_dir.path().to_path_buf(), 4000, 5)?;
-    let lines = PUT_FILE.lines();
-    for (i, line) in lines.enumerate() {
-        let cmd = Cmd::try_from(line)?;
-        match cmd {
-            Cmd::Get { key, want } => {
-                let got = storage.get(key)?;
-                assert_eq!(want, got.as_deref(), "line {i} {cmd:?}");
-            }
-            Cmd::Put { key, value } => {
-                storage.insert(key.to_owned(), value.to_owned())?;
-            }
-            Cmd::Del { key } => {
-                storage.delete(key.to_owned())?;
+
+    let runtime = Runtime::new(256, 0)?;
+    runtime.block_on(async {
+        let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
+        let mut storage = Storage::new(temp_dir.path().to_path_buf(), 4000, 5).await?;
+        let lines = PUT_FILE.lines();
+        for (i, line) in lines.enumerate() {
+            let cmd = Cmd::try_from(line)?;
+            match cmd {
+                Cmd::Get { key, want } => {
+                    let got = storage.get(key).await?;
+                    assert_eq!(want, got.as_deref(), "line {i} {cmd:?}");
+                }
+                Cmd::Put { key, value } => {
+                    storage.insert(key.to_owned(), value.to_owned()).await?;
+                }
+                Cmd::Del { key } => {
+                    storage.delete(key.to_owned()).await?;
+                }
             }
         }
-    }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 #[test]
 fn put_delete() -> Result<(), Box<dyn error::Error>> {
     initialize();
-    let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
-    let mut storage = Storage::new(temp_dir.path().to_path_buf(), 4000, 5)?;
-    let lines = PUT_DELETE_FILE.lines();
-    for (i, line) in lines.enumerate() {
-        let cmd = Cmd::try_from(line)?;
-        match cmd {
-            Cmd::Get { key, want } => {
-                let got = storage.get(key)?;
-                assert_eq!(want, got.as_deref(), "line {i} {cmd:?}");
-            }
-            Cmd::Put { key, value } => {
-                storage.insert(key.to_owned(), value.to_owned())?;
-            }
-            Cmd::Del { key } => {
-                storage.delete(key.to_owned())?;
+
+    let runtime = Runtime::new(256, 0)?;
+    runtime.block_on(async {
+        let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
+        let mut storage = Storage::new(temp_dir.path().to_path_buf(), 4000, 5).await?;
+        let lines = PUT_DELETE_FILE.lines();
+        for (i, line) in lines.enumerate() {
+            let cmd = Cmd::try_from(line)?;
+            match cmd {
+                Cmd::Get { key, want } => {
+                    let got = storage.get(key).await?;
+                    assert_eq!(want, got.as_deref(), "line {i} {cmd:?}");
+                }
+                Cmd::Put { key, value } => {
+                    storage.insert(key.to_owned(), value.to_owned()).await?;
+                }
+                Cmd::Del { key } => {
+                    storage.delete(key.to_owned()).await?;
+                }
             }
         }
-    }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 #[test]
 fn put_delete_with_storage_resets() -> Result<(), Box<dyn error::Error>> {
     initialize();
-    let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
-    let mut storage = Storage::new(temp_dir.path().to_path_buf(), 4000, 5)?;
-    let lines = PUT_DELETE_FILE.lines();
-    for (i, line) in lines.enumerate() {
-        if i % 800 == 0 {
-            storage = Storage::new(temp_dir.path().to_path_buf(), 4000, 5)?;
+
+    let runtime = Runtime::new(256, 0)?;
+    runtime.block_on(async {
+        let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
+        let mut storage = Storage::new(temp_dir.path().to_path_buf(), 4000, 5).await?;
+        let lines = PUT_DELETE_FILE.lines();
+        for (i, line) in lines.enumerate() {
+            if i % 800 == 0 {
+                storage = Storage::new(temp_dir.path().to_path_buf(), 4000, 5).await?;
+            }
+
+            let cmd = Cmd::try_from(line)?;
+            match cmd {
+                Cmd::Get { key, want } => {
+                    let got = storage.get(key).await?;
+                    assert_eq!(want, got.as_deref(), "line {i} {cmd:?}");
+                }
+                Cmd::Put { key, value } => {
+                    storage.insert(key.to_owned(), value.to_owned()).await?;
+                }
+                Cmd::Del { key } => {
+                    storage.delete(key.to_owned()).await?;
+                }
+            }
         }
 
-        let cmd = Cmd::try_from(line)?;
-        match cmd {
-            Cmd::Get { key, want } => {
-                let got = storage.get(key)?;
-                assert_eq!(want, got.as_deref(), "line {i} {cmd:?}");
-            }
-            Cmd::Put { key, value } => {
-                storage.insert(key.to_owned(), value.to_owned())?;
-            }
-            Cmd::Del { key } => {
-                storage.delete(key.to_owned())?;
-            }
-        }
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 #[test]
 fn data_survives_crash_before_flush() -> Result<(), Box<dyn error::Error>> {
     initialize();
-    let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
-    let mut storage = Storage::new(temp_dir.path().to_path_buf(), 10, 5)?;
+    let runtime = Runtime::new(256, 0)?;
+    runtime.block_on(async {
+        let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
+        let mut storage = Storage::new(temp_dir.path().to_path_buf(), 10, 5).await?;
 
-    storage.insert("one".to_owned(), "value one".to_owned())?;
-    storage.insert("two".to_owned(), "value two".to_owned())?;
-    storage.delete("two".to_owned())?;
+        storage.insert("one".to_owned(), "value one".to_owned()).await?;
+        storage.insert("two".to_owned(), "value two".to_owned()).await?;
+        storage.delete("two".to_owned()).await?;
 
-    let mut storage = Storage::new(temp_dir.path().to_path_buf(), 10, 5)?;
+        let mut storage = Storage::new(temp_dir.path().to_path_buf(), 10, 5).await?;
 
-    assert_eq!(Some("value one".to_owned()), storage.get("one")?);
-    assert_eq!(None, storage.get("two")?);
+        assert_eq!(Some("value one".to_owned()), storage.get("one").await?);
+        assert_eq!(None, storage.get("two").await?);
 
-    Ok(())
+        Ok(())
+    })
 }
 
 #[test]
 fn compaction() -> Result<(), Box<dyn error::Error>> {
     initialize();
-    let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
-    let mut storage = Storage::new(temp_dir.path().to_path_buf(), 2, 2)?;
 
-    storage.insert("1".to_owned(), "one".to_owned())?;
-    storage.insert("2".to_owned(), "two".to_owned())?;
-    storage.insert("3".to_owned(), "three".to_owned())?;
-    storage.insert("4".to_owned(), "four".to_owned())?;
-    storage.insert("5".to_owned(), "five".to_owned())?;
-    storage.delete("2".to_owned())?;
-    assert_eq!(None, storage.get("2")?);
-    storage.insert("2".to_owned(), "two".to_owned())?;
-    storage.insert("3".to_owned(), "updated three".to_owned())?;
+    let runtime = Runtime::new(256, 0)?;
+    runtime.block_on(async {
+        let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
+        let mut storage = Storage::new(temp_dir.path().to_path_buf(), 2, 2).await?;
 
-    assert_eq!(Some("one".to_owned()), storage.get("1")?);
-    assert_eq!(Some("two".to_owned()), storage.get("2")?);
-    assert_eq!(Some("updated three".to_owned()), storage.get("3")?);
-    assert_eq!(Some("four".to_owned()), storage.get("4")?);
-    assert_eq!(Some("five".to_owned()), storage.get("5")?);
+        storage.insert("1".to_owned(), "one".to_owned()).await?;
+        storage.insert("2".to_owned(), "two".to_owned()).await?;
+        storage.insert("3".to_owned(), "three".to_owned()).await?;
+        storage.insert("4".to_owned(), "four".to_owned()).await?;
+        storage.insert("5".to_owned(), "five".to_owned()).await?;
+        storage.delete("2".to_owned()).await?;
+        assert_eq!(None, storage.get("2").await?);
+        storage.insert("2".to_owned(), "two".to_owned()).await?;
+        storage.insert("3".to_owned(), "updated three".to_owned()).await?;
 
-    Ok(())
+        assert_eq!(Some("one".to_owned()), storage.get("1").await?);
+        assert_eq!(Some("two".to_owned()), storage.get("2").await?);
+        assert_eq!(Some("updated three".to_owned()), storage.get("3").await?);
+        assert_eq!(Some("four".to_owned()), storage.get("4").await?);
+        assert_eq!(Some("five".to_owned()), storage.get("5").await?);
+
+        Ok(())
+    })
 }

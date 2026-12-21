@@ -53,6 +53,12 @@ impl From<&io_uring_cqe> for Completion {
             Operation::Read(_, slice_mut, operation_handle) => {
                 Completion::Read(slice_mut, result.map(|r| r as usize), operation_handle)
             }
+            Operation::SyncAll(_, operation_handle) => {
+                Completion::SyncAll(result.map(drop), operation_handle)
+            }
+            Operation::SyncData(_, operation_handle) => {
+                Completion::SyncData(result.map(drop), operation_handle)
+            }
         }
     }
 }
@@ -265,6 +271,50 @@ impl DriverOS for IO {
                 slice_len as c_uint,
                 __u64::MAX, //TODO check if a configurable offset parameter would be helpful
             );
+            (*sqe).user_data = operation_ptr as __u64;
+        }
+
+        handle
+    }
+
+    fn sync_all(&mut self, file: File) -> OperationHandle<io::Result<()>> {
+        let handle = OperationHandle::default();
+        let fd = file.as_raw_fd();
+        let operation = Operation::SyncAll(file, handle.clone());
+
+        let sqe = unsafe { io_uring_get_sqe(&mut self.ring) };
+        if sqe.is_null() {
+            self.pending.push_back(operation);
+            return handle;
+        }
+
+        let operation_ptr = Box::into_raw(Box::new(operation));
+
+        unsafe {
+            io_uring_prep_fsync(sqe, fd, 0);
+            (*sqe).user_data = operation_ptr as __u64;
+        }
+
+        handle
+    }
+
+
+
+    fn sync_data(&mut self, file: File) -> OperationHandle<io::Result<()>> {
+        let handle = OperationHandle::default();
+        let fd = file.as_raw_fd();
+        let operation = Operation::SyncAll(file, handle.clone());
+
+        let sqe = unsafe { io_uring_get_sqe(&mut self.ring) };
+        if sqe.is_null() {
+            self.pending.push_back(operation);
+            return handle;
+        }
+
+        let operation_ptr = Box::into_raw(Box::new(operation));
+
+        unsafe {
+            io_uring_prep_fsync(sqe, fd, IORING_FSYNC_DATASYNC);
             (*sqe).user_data = operation_ptr as __u64;
         }
 

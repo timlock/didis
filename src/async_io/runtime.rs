@@ -267,7 +267,7 @@ impl Runtime {
     {
         CURRENT.with_borrow(|ctx| {
             let ctx = ctx.as_ref().unwrap();
-            let mut context = Context::from_waker(&Waker::noop());
+            let mut context = Context::from_waker(Waker::noop());
 
             let mut future = pin!(future);
 

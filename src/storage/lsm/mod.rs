@@ -1,14 +1,17 @@
+mod bloom;
 mod manifest;
 mod sstable;
 pub mod storage;
 mod wal;
-mod bloom;
 
+use crate::async_io::ReadAsync;
+use crate::async_io::buf::{BufReader, BufWriter};
 use std::array::TryFromSliceError;
 use std::fmt::{Debug, Display};
 use std::fs::File;
-use std::io::{BufRead, BufWriter, IntoInnerError, Seek, Write};
+use std::io::{BufRead, Seek, Write};
 use std::num::ParseIntError;
+use std::ops::Deref;
 use std::str::Utf8Error;
 use std::string::FromUtf8Error;
 use std::{error, fmt, io};
@@ -25,7 +28,6 @@ pub enum Error {
     InvalidTableName(String),
     InvalidManifestEntry(String),
     NoManifestEntryForLevel(usize),
-    IntoInner(IntoInnerError<BufWriter<File>>),
     UnexpectedCharacter { want: char, got: char },
     UnexpectedByte { want: u8, got: u8 },
     ChecksumMismatch { want: u64, got: u64 },
@@ -46,7 +48,6 @@ impl Display for Error {
             Error::InvalidManifestEntry(name) => {
                 write!(f, "Manifest contains invalid entry {}", name)
             }
-            Error::IntoInner(e) => write!(f, "{}", e),
             Error::UnexpectedCharacter { want, got } => {
                 write!(f, "Expected character '{want}' got '{got}'")
             }
@@ -90,12 +91,6 @@ impl From<TryFromSliceError> for Error {
 impl From<ParseIntError> for Error {
     fn from(value: ParseIntError) -> Self {
         Error::ParseIntError(value)
-    }
-}
-
-impl From<IntoInnerError<BufWriter<File>>> for Error {
-    fn from(value: IntoInnerError<BufWriter<File>>) -> Self {
-        Error::IntoInner(value)
     }
 }
 
@@ -150,12 +145,15 @@ impl TryFrom<u8> for OperationCode {
     }
 }
 
-fn read_length_prefixed_string<R: BufRead + Seek>(source: &mut R) -> Result<String, Error> {
-    expect_byte(source, b'$')?;
-    let len = read_length(source)?;
+async fn read_length_prefixed_string_async<R: ReadAsync + Seek>(
+    source: &mut BufReader<R>,
+) -> Result<String, Error> {
+    expect_byte_async(source, b'$').await?;
+    let len = read_length_async(source).await?;
 
-    let mut buf = vec![0;len as usize];
-    source.read_exact(&mut buf)?;
+    let mut buf = vec![0; len as usize];
+    let result = source.read_exact_buffered_async(&mut buf).await;
+    result?;
     let string = String::from_utf8(buf)?;
 
     Ok(string)
@@ -163,12 +161,30 @@ fn read_length_prefixed_string<R: BufRead + Seek>(source: &mut R) -> Result<Stri
 
 fn write_length_prefixed_string(destination: &mut impl Write, value: &str) -> io::Result<()> {
     destination.write_all(b"$")?;
-    write_length(destination, value.len() as u64)?;
+    destination.write_all(Length::from(value.len() as u64).as_ref())?;
 
     write!(destination, "{}", value)?;
     Ok(())
 }
 
+async fn write_length_prefixed_string_async(
+    destination: &mut BufWriter<File>,
+    value: &str,
+) -> io::Result<()> {
+    let result = destination.write_all_buffered_async(b"$").await;
+    result?;
+
+    let len = Length::from(value.len() as u64);
+    let result = destination.write_all_buffered_async(len.as_ref()).await;
+    result?;
+
+    let result = destination.write_all_buffered_async(value.as_bytes()).await;
+    result?;
+
+    Ok(())
+}
+
+// TODO replace usage with write_length
 fn write_integer(destination: &mut impl Write, integer: u64) -> io::Result<usize> {
     destination.write_all(b":")?;
     let bytes = integer.to_le_bytes();
@@ -183,57 +199,106 @@ const FOURTEEN_BIT_LEN: u8 = 0b0100_0000;
 const FOUR_BYTE_LEN: u8 = 0b1000_0000;
 const EIGHT_BYTE_LEN: u8 = 0b1000_0001;
 
-fn write_length(destination: &mut impl Write, len: u64) -> io::Result<()> {
-    let buf: &[u8] = if len < 1 << 6 {
-        &[len as u8]
-    } else if len < 1 << 14 {
-        &[(len >> 8) as u8 | FOURTEEN_BIT_LEN, len as u8]
-    } else if len <= u32::MAX as u64 {
-        let bytes = (len as u32).to_le_bytes();
-        &[FOUR_BYTE_LEN, bytes[0], bytes[1], bytes[2], bytes[3]]
-    } else {
-        let bytes = len.to_le_bytes();
-        &[
-            EIGHT_BYTE_LEN,
-            bytes[0],
-            bytes[1],
-            bytes[2],
-            bytes[3],
-            bytes[4],
-            bytes[5],
-            bytes[6],
-            bytes[7],
-        ]
-    };
-
-    destination.write_all(buf)
+pub enum Length {
+    Byte([u8; 1]),
+    Short([u8; 2]),
+    Integer([u8; 5]),
+    Long([u8; 9]),
 }
 
-fn read_length(source: &mut impl BufRead) -> io::Result<u64> {
+impl Deref for Length {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Length::Byte(b) => b,
+            Length::Short(b) => b,
+            Length::Integer(b) => b,
+            Length::Long(b) => b,
+        }
+    }
+}
+
+impl From<u64> for Length {
+    fn from(len: u64) -> Self {
+        if len < 1 << 6 {
+            Length::Byte([len as u8])
+        } else if len < 1 << 14 {
+            Length::Short([(len >> 8) as u8 | FOURTEEN_BIT_LEN, len as u8])
+        } else if len <= u32::MAX as u64 {
+            let bytes = (len as u32).to_le_bytes();
+            Length::Integer([FOUR_BYTE_LEN, bytes[0], bytes[1], bytes[2], bytes[3]])
+        } else {
+            let bytes = len.to_le_bytes();
+            Length::Long([
+                EIGHT_BYTE_LEN,
+                bytes[0],
+                bytes[1],
+                bytes[2],
+                bytes[3],
+                bytes[4],
+                bytes[5],
+                bytes[6],
+                bytes[7],
+            ])
+        }
+    }
+}
+
+async fn read_length_async<R: ReadAsync>(source: &mut BufReader<R>) -> io::Result<u64> {
     let mut first_part = [0; 1];
-    source.read_exact(&mut first_part)?;
+    source.read_exact_buffered_async(&mut first_part).await?;
 
     let len = match first_part[0] >> 6 {
         0 => first_part[0] as u64,
         1 => {
             let mut second_part = [0; 1];
-            source.read_exact(&mut second_part)?;
+            source.read_exact_buffered_async(&mut second_part).await?;
             u16::from_le_bytes([first_part[0] & 0b0011_1111, second_part[0]]) as u64
         }
         3 if first_part[0] == FOUR_BYTE_LEN => {
             let mut remaining_parts = [0; 4];
-            source.read_exact(&mut remaining_parts)?;
-            u32::from_le_bytes(remaining_parts) as u64
+            source
+                .read_exact_buffered_async(&mut remaining_parts)
+                .await?;
+            u32::from_le_bytes(
+                remaining_parts
+                    .try_into()
+                    .expect("vec should have length of 4"),
+            ) as u64
         }
         3 if first_part[0] == EIGHT_BYTE_LEN => {
             let mut remaining_parts = [0; 8];
-            source.read_exact(&mut remaining_parts)?;
-            u64::from_le_bytes(remaining_parts)
+            source
+                .read_exact_buffered_async(&mut remaining_parts)
+                .await?;
+            u64::from_le_bytes(
+                remaining_parts
+                    .try_into()
+                    .expect("vec should have length of 4"),
+            )
         }
         _ => panic!("it should not be possible that a byte right shifted by 6 is greater than 3"),
     };
 
     Ok(len)
+}
+
+async fn read_integer_async<T: ReadAsync>(source: &mut BufReader<T>) -> Result<u64, Error> {
+    expect_byte_async(source, b':').await?;
+
+    let mut buf = Vec::new();
+    if source.read_until(b';', &mut buf).await? == 0 {
+        return Err(Error::Truncated);
+    };
+    match buf.pop() {
+        Some(b';') => {}
+        Some(_) | None => return Err(Error::Truncated),
+    }
+
+    let integer = u64::from_le_bytes(buf.as_slice().try_into()?);
+
+    Ok(integer)
 }
 
 fn read_integer(mut source: &mut impl BufRead) -> Result<u64, Error> {
@@ -253,24 +318,23 @@ fn read_integer(mut source: &mut impl BufRead) -> Result<u64, Error> {
     Ok(integer)
 }
 
-fn read_operation<R: BufRead + Seek>(source: &mut R) -> Result<Operation, Error> {
+async fn read_operation_async<R: ReadAsync + Seek>(
+    source: &mut BufReader<R>,
+) -> Result<Operation, Error> {
     let mut op_code_bytes = [0u8; 1];
-    let n = source.read(&mut op_code_bytes)?;
-    if n == 0 {
-        return Err(Error::Truncated);
-    }
+    source.read_exact_buffered_async(&mut op_code_bytes).await?;
 
     let op_code = OperationCode::try_from(op_code_bytes[0])?;
 
     match op_code {
         OperationCode::Insert => {
-            let key = read_length_prefixed_string(source)?;
-            let value = read_length_prefixed_string(source)?;
+            let key = read_length_prefixed_string_async(source).await?;
+            let value = read_length_prefixed_string_async(source).await?;
 
             Ok(Operation::Insert(key, value))
         }
         OperationCode::Delete => {
-            let key = read_length_prefixed_string(source)?;
+            let key = read_length_prefixed_string_async(source).await?;
 
             Ok(Operation::Delete(key))
         }
@@ -293,6 +357,37 @@ fn write_operation(destination: &mut impl Write, operation: &Operation) -> io::R
     Ok(())
 }
 
+async fn write_operation_async(
+    destination: &mut BufWriter<File>,
+    operation: &Operation,
+) -> io::Result<()> {
+    let operation_code = OperationCode::from(operation);
+    let result = destination
+        .write_all_buffered_async(&[u8::from(&operation_code)])
+        .await;
+    result?;
+
+    match operation {
+        Operation::Insert(key, value) => {
+            write_length_prefixed_string_async(destination, key).await?;
+            write_length_prefixed_string_async(destination, value).await?;
+        }
+        Operation::Delete(key) => {
+            write_length_prefixed_string_async(destination, key).await?;
+        }
+    }
+    Ok(())
+}
+async fn expect_byte_async<R: ReadAsync>(source: &mut BufReader<R>, want: u8) -> Result<(), Error> {
+    let mut buf = [0; 1];
+    source.read_exact_buffered_async(&mut buf).await?;
+    
+    if buf[0] != want {
+        return Err(Error::UnexpectedByte { want, got: buf[0] });
+    }
+
+    Ok(())
+}
 fn expect_byte(source: &mut impl BufRead, want: u8) -> Result<(), Error> {
     let mut buf = [0; 1];
     source.read_exact(&mut buf)?;

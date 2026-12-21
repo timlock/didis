@@ -4,12 +4,10 @@ use crate::async_io::{AcceptAsync, ReadAsync, WriteAsync};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 
-
 impl AcceptAsync for TcpListener {
-    fn accept_async(&self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> {
+    fn accept_async(&self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> + use<>{
         CURRENT.with_borrow(|ctx| {
-            ctx
-                .as_ref()
+            ctx.as_ref()
                 .unwrap()
                 .driver
                 .borrow_mut()
@@ -18,12 +16,13 @@ impl AcceptAsync for TcpListener {
     }
 }
 
-
 impl ReadAsync for TcpStream {
-    fn read_async(&self, buf: SliceMut) -> impl Future<Output = (io::Result<usize>, SliceMut)> {
+    fn read_async(
+        &mut self,
+        buf: SliceMut,
+    ) -> impl Future<Output = (io::Result<usize>, SliceMut)> + use<> {
         CURRENT.with_borrow(|ctx| {
-            ctx
-                .as_ref()
+            ctx.as_ref()
                 .unwrap()
                 .driver
                 .borrow_mut()
@@ -32,13 +31,10 @@ impl ReadAsync for TcpStream {
     }
 }
 
-
-
 impl WriteAsync for TcpStream {
-    fn write_async(&mut self, buf: Slice) -> impl Future<Output = (io::Result<(usize)>, Slice)> {
+    fn write_async(&mut self, buf: Slice) -> impl Future<Output = (io::Result<(usize)>, Slice)> + use<>{
         CURRENT.with_borrow(|ctx| {
-            ctx
-                .as_ref()
+            ctx.as_ref()
                 .unwrap()
                 .driver
                 .borrow_mut()
@@ -59,7 +55,7 @@ mod tests {
 
     #[test]
     fn accept() -> Result<(), Box<dyn error::Error>> {
-        let runtime = Runtime::new(256,0)?;
+        let runtime = Runtime::new(256, 0)?;
         runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:8000")?;
             listener.set_nonblocking(true)?;
@@ -79,7 +75,7 @@ mod tests {
 
     #[test]
     fn echo() -> Result<(), Box<dyn error::Error>> {
-        let runtime = Runtime::new(256,0)?;
+        let runtime = Runtime::new(256, 0)?;
         runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:8001")?;
             listener.set_nonblocking(true)?;
@@ -94,9 +90,7 @@ mod tests {
 
                 eprintln!("Sending hello to server");
                 let sent = b"hello";
-                let (len, buf) = socket
-                    .write_async(sent.to_vec().slice(..sent.len()))
-                    .await;
+                let (len, buf) = socket.write_async(sent.to_vec().slice(..sent.len())).await;
                 assert_eq!(sent.len(), len.unwrap());
 
                 eprintln!("Waiting for response from server");

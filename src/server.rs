@@ -103,11 +103,9 @@ impl Server {
 
                     let (sender, receiver) = channel();
                     self.connections.lock().unwrap().insert(client_id, sender);
-                    let buf_writer = BufWriter::new(stream.try_clone()?);
                     let mut connection = ConnectionHandler {
                         client_id,
                         receiver,
-                        buf_writer,
                         stream,
                         command_sender: command_sender.clone(),
                         address,
@@ -333,23 +331,25 @@ struct ConnectionHandler {
     receiver: Receiver<SliceMut>,
     stream: TcpStream,
     address: SocketAddr,
-    buf_writer: BufWriter<TcpStream>,
     command_sender: Sender<(u64, SliceMut)>,
 }
 
 impl ConnectionHandler {
     async fn serve(&mut self) -> io::Result<()> {
         let buffer_in = acquire_buffer();
+        let mut stream_in = self.stream.try_clone()?;
+        let mut stream_out = self.stream.try_clone()?;
 
         let mut receive_fut = self.stream.read_async(buffer_in.slice_mut(..));
         let mut pub_sub_fut = self.receiver.recv();
 
         loop {
-            match select_without_drop(receive_fut, pub_sub_fut).await {
-                SelectResult::A(((received, mut slice_mut), pending_fut)) => {
+            match { select_without_drop(receive_fut, pub_sub_fut).await } {
+                SelectResult::A(((received, slice_mut), pending_fut)) => {
                     let received = received?;
+
                     if received == 0 {
-                        return io::Result::Ok(());
+                        return Ok(());
                     }
 
                     debug!(
@@ -363,7 +363,7 @@ impl ConnectionHandler {
                         .unwrap();
 
                     let buffer_in = acquire_buffer();
-                    receive_fut = self.stream.read_async(buffer_in.slice_mut(..));
+                    receive_fut = stream_in.read_async(buffer_in.slice_mut(..));
                     pub_sub_fut = pending_fut;
                 }
                 SelectResult::B((slice_mut, pending_fut)) => {
@@ -383,14 +383,13 @@ impl ConnectionHandler {
                         self.client_id
                     );
 
-                    let (result, slice) =
-                        self.buf_writer.write_all_async(slice_mut.slice(..)).await;
+                    let (result, slice) = stream_out.write_all_async(slice_mut.slice(..)).await;
+
                     result?;
-                    self.buf_writer.flush().await?;
 
                     return_buffer(slice.into_inner());
                 }
-            };
+            }
         }
     }
 }

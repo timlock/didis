@@ -50,7 +50,11 @@ impl Driver {
         self.inner.receive(socket, buffer)
     }
 
-    pub fn write(&mut self, file: File, slice: Slice) -> OperationHandle<(io::Result<usize>, Slice)> {
+    pub fn write(
+        &mut self,
+        file: File,
+        slice: Slice,
+    ) -> OperationHandle<(io::Result<usize>, Slice)> {
         self.inner.write(file, slice)
     }
 
@@ -60,6 +64,14 @@ impl Driver {
         buffer: SliceMut,
     ) -> OperationHandle<(io::Result<usize>, SliceMut)> {
         self.inner.read(file, buffer)
+    }
+
+    pub fn sync_all(&mut self, file: File) -> OperationHandle<io::Result<()>> {
+        self.inner.sync_all(file)
+    }
+
+    pub fn sync_data(&mut self, file: File) -> OperationHandle<io::Result<()>> {
+        self.inner.sync_data(file)
     }
 
     pub fn poll(&mut self) -> io::Result<()> {
@@ -82,8 +94,15 @@ impl Driver {
 }
 
 pub trait DriverOS {
-    fn accept(&mut self, listener: TcpListener) -> OperationHandle<io::Result<(TcpStream, SocketAddr)>>;
-    fn send(&mut self, socket: TcpStream, slice: Slice) -> OperationHandle<(io::Result<usize>, Slice)>;
+    fn accept(
+        &mut self,
+        listener: TcpListener,
+    ) -> OperationHandle<io::Result<(TcpStream, SocketAddr)>>;
+    fn send(
+        &mut self,
+        socket: TcpStream,
+        slice: Slice,
+    ) -> OperationHandle<(io::Result<usize>, Slice)>;
     fn receive(
         &mut self,
         socket: TcpStream,
@@ -92,7 +111,15 @@ pub trait DriverOS {
 
     fn write(&mut self, file: File, slice: Slice) -> OperationHandle<(io::Result<usize>, Slice)>;
 
-    fn read(&mut self, file: File, slice_mut: SliceMut) -> OperationHandle<(io::Result<usize>, SliceMut)>;
+    fn read(
+        &mut self,
+        file: File,
+        slice_mut: SliceMut,
+    ) -> OperationHandle<(io::Result<usize>, SliceMut)>;
+
+    fn sync_all(&mut self, file: File) -> OperationHandle<io::Result<()>>;
+
+    fn sync_data(&mut self, file: File) -> OperationHandle<io::Result<()>>;
 
     fn poll(&mut self) -> io::Result<impl Iterator<Item = Completion>>;
     fn poll_timeout(&mut self, duration: Duration) -> io::Result<impl Iterator<Item = Completion>>;
@@ -124,6 +151,15 @@ pub enum Completion {
         io::Result<usize>,
         OperationHandle<(io::Result<usize>, SliceMut)>,
     ),
+    SyncAll(
+        io::Result<()>,
+        OperationHandle<io::Result<()>>,
+    ),
+
+    SyncData(
+        io::Result<()>,
+        OperationHandle<io::Result<()>>,
+    ),
 }
 
 impl Completion {
@@ -149,20 +185,41 @@ impl Completion {
                 handle.result.lock().unwrap().replace((len, slice_mut));
                 handle.waker.lock().unwrap().as_ref().unwrap().wake_by_ref();
             }
+            Completion::SyncAll(result, handle) => {
+                handle.result.lock().unwrap().replace(result);
+                handle.waker.lock().unwrap().as_ref().unwrap().wake_by_ref();
+            }
+            Completion::SyncData(result, handle) => {
+                handle.result.lock().unwrap().replace(result);
+                handle.waker.lock().unwrap().as_ref().unwrap().wake_by_ref();
+            }
         }
     }
 }
 
 enum Operation {
-    Accept(TcpListener, OperationHandle<io::Result<(TcpStream, SocketAddr)>>),
-    Send(TcpStream, Slice, OperationHandle<(io::Result<usize>, Slice)>),
+    Accept(
+        TcpListener,
+        OperationHandle<io::Result<(TcpStream, SocketAddr)>>,
+    ),
+    Send(
+        TcpStream,
+        Slice,
+        OperationHandle<(io::Result<usize>, Slice)>,
+    ),
     Receive(
         TcpStream,
         SliceMut,
         OperationHandle<(io::Result<usize>, SliceMut)>,
     ),
     Write(File, Slice, OperationHandle<(io::Result<usize>, Slice)>),
-    Read(File, SliceMut, OperationHandle<(io::Result<usize>, SliceMut)>),
+    Read(
+        File,
+        SliceMut,
+        OperationHandle<(io::Result<usize>, SliceMut)>,
+    ),
+    SyncAll(File, OperationHandle<io::Result<()>>),
+    SyncData(File, OperationHandle<io::Result<()>>),
 }
 
 #[derive(Debug)]
@@ -213,11 +270,11 @@ impl<T> Future for OperationHandle<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
-use super::*;
+    use super::*;
     use crate::async_io::slice::AsSlice;
     use crate::async_io::slice::AsSliceMut;
     use crate::temp_dir::TempDir;
+    use std::assert_matches;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::str::FromStr;
@@ -345,7 +402,6 @@ use super::*;
         Ok(())
     }
 
-
     #[test]
     fn batch_multiple_operations() -> Result<(), Box<dyn error::Error>> {
         let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
@@ -369,9 +425,7 @@ use super::*;
         let file = File::open(temp_dir.path().join("file"))?;
 
         io.read(file.try_clone()?, vec![0u8; content.len()].slice_mut(..));
-        let mut results = io
-            .poll_timeout(Duration::from_secs(1))?
-            .collect::<Vec<_>>();
+        let mut results = io.poll_timeout(Duration::from_secs(1))?.collect::<Vec<_>>();
         assert_eq!(1, results.len());
         match results.remove(0) {
             Completion::Read(slice_mut, result, _) => {

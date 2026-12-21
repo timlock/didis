@@ -1,11 +1,14 @@
 use crate::async_io::runtime::CURRENT;
 use crate::async_io::slice::{Slice, SliceMut};
-use crate::async_io::{ReadAsync, WriteAsync};
+use crate::async_io::{ReadAsync, SyncFileAsync, WriteAsync};
 use std::fs::File;
 use std::io;
 
 impl ReadAsync for File {
-    fn read_async(&self, buf: SliceMut) -> impl Future<Output = (io::Result<usize>, SliceMut)> {
+    fn read_async(
+        &mut self,
+        buf: SliceMut,
+    ) -> impl Future<Output = (io::Result<usize>, SliceMut)> + use<> {
         CURRENT.with_borrow(|ctx| {
             ctx.as_ref()
                 .unwrap()
@@ -17,13 +20,38 @@ impl ReadAsync for File {
 }
 
 impl WriteAsync for File {
-    fn write_async(&mut self, buf: Slice) -> impl Future<Output = (io::Result<(usize)>, Slice)> {
+    fn write_async(
+        &mut self,
+        buf: Slice,
+    ) -> impl Future<Output = (io::Result<usize>, Slice)> + use<> {
         CURRENT.with_borrow(|ctx| {
             ctx.as_ref()
                 .unwrap()
                 .driver
                 .borrow_mut()
                 .write(self.try_clone().unwrap(), buf)
+        })
+    }
+}
+
+impl SyncFileAsync for File {
+    fn sync_all_async(&mut self) -> impl Future<Output = io::Result<()>> + use<> {
+        CURRENT.with_borrow(|ctx| {
+            ctx.as_ref()
+                .unwrap()
+                .driver
+                .borrow_mut()
+                .sync_all(self.try_clone().unwrap())
+        })
+    }
+
+    fn sync_data_async(&mut self) -> impl Future<Output = io::Result<()>> + use<> {
+        CURRENT.with_borrow(|ctx| {
+            ctx.as_ref()
+                .unwrap()
+                .driver
+                .borrow_mut()
+                .sync_data(self.try_clone().unwrap())
         })
     }
 }
@@ -41,7 +69,6 @@ mod tests {
     fn read_write() -> Result<(), Box<dyn error::Error>> {
         let runtime = Runtime::new(256, 0)?;
         runtime.block_on(async {
-
             let temp_dir = TempDir::new()?;
 
             let mut file = File::create_new(temp_dir.path().join("file"))?;
