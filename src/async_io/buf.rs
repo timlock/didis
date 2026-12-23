@@ -1,4 +1,4 @@
-use crate::async_io::slice::{AsSlice, AsSliceMut, Slice, SliceMut};
+use crate::async_io::slice::{AsSlice, AsSliceMut};
 use crate::async_io::{ReadAsync, WriteAsync};
 use std::io;
 use std::io::{Seek, SeekFrom, Write};
@@ -10,14 +10,20 @@ pub struct BufReader<T> {
     buf: Option<Vec<u8>>,
     reader: T,
     pos: usize,
+    buffer_capacity: usize,
 }
 
 impl<T> BufReader<T> {
     pub fn new(reader: T) -> BufReader<T> {
+        BufReader::with_capacity(reader, BUFFER_SIZE)
+    }
+
+    pub fn with_capacity(reader: T, capacity: usize) -> BufReader<T> {
         BufReader {
             buf: Some(Vec::with_capacity(BUFFER_SIZE)),
             reader,
             pos: 0,
+            buffer_capacity: capacity,
         }
     }
 
@@ -71,7 +77,7 @@ impl<T: ReadAsync> BufReader<T> {
         self.pos = 0;
 
         let mut buf = self.buf.take().unwrap();
-        buf.resize(BUFFER_SIZE, 0);
+        buf.resize(self.buffer_capacity, 0);
 
         let (result, slice_mut) = self.reader.read_async(buf.slice_mut(..)).await;
         let n = result?;
@@ -115,17 +121,21 @@ impl<T: ReadAsync> BufReader<T> {
     }
 
     pub async fn read_until(&mut self, want: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
+        let mut n = 0;
         loop {
             let inner_buf = self.buf.take().unwrap();
 
             if let Some(pos) = inner_buf[self.pos..].iter().position(|got| *got == want) {
                 buf.extend_from_slice(&inner_buf[self.pos..=self.pos + pos]);
                 self.pos += pos + 1;
+                n += pos + 1;
                 self.buf = Some(inner_buf);
                 break;
             }
 
             buf.extend_from_slice(&inner_buf[self.pos..]);
+            n += inner_buf.len() - self.pos;
+            self.pos = inner_buf.len();
             self.buf = Some(inner_buf);
 
             if self.refill_buf().await? == 0 {
@@ -133,7 +143,16 @@ impl<T: ReadAsync> BufReader<T> {
             }
         }
 
-        Ok(buf.len())
+        Ok(n)
+    }
+    pub async fn read_line(&mut self, buf: &mut String) -> io::Result<usize> {
+        let n = unsafe { self.read_until(b'\n', buf.as_mut_vec()).await? };
+
+        if let Err(e) = str::from_utf8(buf.as_bytes()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+
+        Ok(n)
     }
 }
 
@@ -279,12 +298,11 @@ impl<T: WriteAsync> BufWriter<T> {
 mod tests {
     use super::*;
     use crate::async_io::runtime::Runtime;
-    use crate::async_io::slice::{AsSlice, AsSliceMut};
     use crate::temp_dir::TempDir;
+    use std::env;
     use std::error;
     use std::fs::File;
-    use std::io::{BufRead, Read, Seek};
-    use std::{assert_matches, env};
+    use std::io::Read;
 
     #[test]
     fn read_write() -> Result<(), Box<dyn error::Error>> {
@@ -329,36 +347,98 @@ mod tests {
             let mut file = buf_writer.writer;
             file.rewind()?;
 
-            let mut buf_reader = BufReader::new(file);
+            let mut buf_reader = BufReader::with_capacity(file, BUFFER_SIZE);
             assert_eq!(0, buf_reader.stream_position()?);
 
             let mut got = Vec::new();
-            buf_reader.read_until(b'-', &mut got).await?;
+            let n = buf_reader.read_until(b'-', &mut got).await?;
             assert_eq!(b"hello-", got.as_slice());
             assert_eq!(6, buf_reader.pos);
+            assert_eq!(6, n);
 
-            buf_reader.read_until(b'-', &mut got).await?;
+            let n = buf_reader.read_until(b'-', &mut got).await?;
             assert_eq!(b"hello-file-", got.as_slice());
             assert_eq!(11, buf_reader.pos);
+            assert_eq!(5, n);
 
-            buf_reader.read_until(b'-', &mut got).await?;
+            let n = buf_reader.read_until(b'-', &mut got).await?;
             assert_eq!(b"hello-file-1-", got.as_slice());
             assert_eq!(13, buf_reader.pos);
+            assert_eq!(2, n);
 
-            buf_reader.read_until(b'-', &mut got).await?;
+            let n = buf_reader.read_until(b'-', &mut got).await?;
             assert_eq!(b"hello-file-1-23-", got.as_slice());
             assert_eq!(16, buf_reader.pos);
+            assert_eq!(3, n);
 
-            buf_reader.read_until(b'-', &mut got).await?;
+            let n = buf_reader.read_until(b'-', &mut got).await?;
             assert_eq!(b"hello-file-1-23-456-", got.as_slice());
             assert_eq!(20, buf_reader.pos);
+            assert_eq!(4, n);
 
-            buf_reader.read_until(b'-', &mut got).await?;
+            let n = buf_reader.read_until(b'-', &mut got).await?;
             assert_eq!(b"hello-file-1-23-456--", got.as_slice());
             assert_eq!(21, buf_reader.pos);
+            assert_eq!(1, n);
 
-            buf_reader.read_until(b'-', &mut got).await?;
+            let n = buf_reader.read_until(b'-', &mut got).await?;
             assert_eq!(b"hello-file-1-23-456--", got.as_slice());
+            assert_eq!(0, buf_reader.pos); // BufReader has reached EOF and tries to refill buffer which resets the BufReaderPosition
+            assert_eq!(0, n);
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn read_line() -> Result<(), Box<dyn error::Error>> {
+        let runtime = Runtime::new(256, 0)?;
+        runtime.block_on(async {
+            let temp_dir = TempDir::create(env::current_dir()?.join("temp"))?;
+
+            let mut buf_writer = BufWriter::new(File::create_new(temp_dir.path().join("file"))?);
+
+            let want = b"hello-file-1-23-456--";
+
+            buf_writer.write_all_buffered_async(b"line 1\n").await?;
+            buf_writer.write_all_buffered_async(b"line 2\n").await?;
+            buf_writer.write_all_buffered_async(b"line 3\n").await?;
+            buf_writer.write_all_buffered_async(b"line 4\n").await?;
+            buf_writer.flush().await?;
+
+            let mut file = buf_writer.writer;
+            file.rewind()?;
+
+            let mut buf_reader = BufReader::with_capacity(file, BUFFER_SIZE);
+            assert_eq!(0, buf_reader.stream_position()?);
+
+            let mut got = String::new();
+            let n = buf_reader.read_line(&mut got).await?;
+            assert_eq!("line 1\n", got);
+            assert_eq!(7, buf_reader.pos);
+            assert_eq!(7, n);
+
+            let mut got = String::new();
+            let n = buf_reader.read_line(&mut got).await?;
+            assert_eq!("line 2\n", got);
+            assert_eq!(14, buf_reader.pos);
+            assert_eq!(7, n);
+
+            let mut got = String::new();
+            let n = buf_reader.read_line(&mut got).await?;
+            assert_eq!("line 3\n", got);
+            assert_eq!(21, buf_reader.pos);
+            assert_eq!(7, n);
+
+            let mut got = String::new();
+            let n = buf_reader.read_line(&mut got).await?;
+            assert_eq!("line 4\n", got);
+            assert_eq!(28, buf_reader.pos);
+            assert_eq!(7, n);
+
+            let mut got = String::new();
+            let n = buf_reader.read_line(&mut got).await?;
+            assert_eq!("", got);
             assert_eq!(0, buf_reader.pos); // BufReader has reached EOF and tries to refill buffer which resets the BufReaderPosition
 
             Ok(())
@@ -381,7 +461,7 @@ mod tests {
             let mut file = buf_writer.writer;
             file.rewind()?;
 
-            let mut buf_reader = BufReader::new(file);
+            let mut buf_reader = BufReader::with_capacity(file, BUFFER_SIZE);
 
             let mut buf = vec![0u8; want.len()];
             buf_reader.read_exact_buffered_async(&mut buf).await?;

@@ -264,7 +264,7 @@ where
 {
     fn open(source: R) -> io::Result<DataReader<R>> {
         Ok(DataReader {
-            file: BufReader::new(source),
+            file: BufReader::with_capacity(source, BLOCK_SIZE),
         })
     }
 
@@ -312,7 +312,7 @@ where
 {
     fn open(source: R) -> io::Result<IndexReader<R>> {
         Ok(IndexReader {
-            file: BufReader::new(source),
+            file: BufReader::with_capacity(source, BLOCK_SIZE),
         })
     }
 

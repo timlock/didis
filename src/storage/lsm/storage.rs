@@ -1,4 +1,5 @@
-use crate::async_io::ReadAsync;
+use crate::async_io::slice::AsSlice;
+use crate::async_io::{ReadAsync, SyncFileAsync, WriteAsync};
 use crate::heap::MinHeap;
 use crate::radix_tree::RadixTree;
 use crate::storage::lsm::bloom::{BloomFilter, BloomFilterBuilder};
@@ -97,7 +98,7 @@ impl Storage {
             directory: directory_path,
         };
         info!("Reading manifest file");
-        let levels = match read_manifest(&locations.manifest, &locations) {
+        let levels = match read_manifest(&locations.manifest, &locations).await {
             Ok(levels) => {
                 info!(
                     "Found {} tables",
@@ -276,7 +277,7 @@ impl Storage {
         bloom_filter_builder.append(keys);
 
         self.save_table(table, writer, bloom_filter_builder).await?;
-        self.save_manifest()?;
+        self.save_manifest().await?;
 
         self.write_ahead_log.truncate().await?;
 
@@ -334,7 +335,7 @@ impl Storage {
 
         self.save_table(table, writer, bloom_filter_builder).await?;
 
-        self.save_manifest()?;
+        self.save_manifest().await?;
 
         for metadata in old_levels
             .into_values()
@@ -361,7 +362,7 @@ impl Storage {
         let bloom_filter = bloom_filter_builder.build(0.01, 5);
 
         let bloom_filter_file_path = self.locations.bloom_filter_file_path(&metadata.name);
-        create_bloom_filter(&bloom_filter, &bloom_filter_file_path)?;
+        create_bloom_filter(&bloom_filter, &bloom_filter_file_path).await?;
 
         self.sync_table_dir(&metadata.name)?;
 
@@ -369,19 +370,19 @@ impl Storage {
         Ok(())
     }
 
-    fn save_manifest(&mut self) -> Result<(), Error> {
+    async fn save_manifest(&mut self) -> Result<(), Error> {
         let mut manifest_writer = ManifestWriter::create(&self.locations.manifest_temp)?;
 
         for (level, tables) in self.levels.iter() {
-            manifest_writer.write_level(
-                *level,
-                tables
-                    .iter()
-                    .map(|(table, _, _)| (&table.key_range, table.name.as_str())),
-            )?;
+            manifest_writer.write_level_header(*level).await?;
+            for (metadata, _, _) in tables {
+                manifest_writer
+                    .write_table(&metadata.key_range, &metadata.name)
+                    .await?;
+            }
         }
 
-        manifest_writer.sync()?;
+        manifest_writer.sync().await?;
         fs::rename(&self.locations.manifest_temp, &self.locations.manifest)?;
         File::open(&self.locations.manifest)?.sync_all()?;
         self.sync_root_dir()?;
@@ -511,11 +512,13 @@ fn create_table(
     Ok((table, writer))
 }
 
-fn create_bloom_filter(bloom_filter: &BloomFilter, path: impl AsRef<Path>) -> io::Result<()> {
+async fn create_bloom_filter(bloom_filter: &BloomFilter, path: impl AsRef<Path>) -> io::Result<()> {
     let bytes = Vec::try_from(bloom_filter)?;
-    fs::write(&path, bytes)?;
+    let mut file = File::create(&path)?;
+    let (result, _) = file.write_all_async(bytes.slice(..)).await;
+    result?;
 
-    File::open(&path)?.sync_all()?;
+    file.sync_all_async().await?;
     Ok(())
 }
 
@@ -582,14 +585,14 @@ impl MemTableValue {
         MemTableValue::Value(value)
     }
 }
-fn read_manifest(
+async fn read_manifest(
     manifest_path: impl AsRef<Path>,
     locations: &Locations,
 ) -> Result<BTreeMap<u32, Vec<SSTableMetadata>>, Error> {
     let manifest_file = File::open(&manifest_path)?;
     let mut manifest_reader = ManifestReader::open(manifest_file)?;
 
-    let level_entries = manifest_reader.read_all()?;
+    let level_entries = manifest_reader.read_all().await?;
     let mut levels = BTreeMap::new();
     for (level, entries) in level_entries {
         let mut tables = Vec::new();
