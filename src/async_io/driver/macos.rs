@@ -2,8 +2,8 @@ use crate::async_io::driver::{Completion, DriverOS, Operation, OperationHandle};
 use crate::async_io::slice::{Slice, SliceMut};
 use libc::{
     EVFILT_READ, EVFILT_WRITE,
-    EV_ADD, EV_CLEAR, EV_ONESHOT, close, kevent, kqueue, time_t,
-    timespec,
+    EV_ADD, EV_CLEAR, EV_ONESHOT, close, kevent,
+    kqueue, time_t, timespec,
 };
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -39,6 +39,8 @@ impl From<Operation> for Completion {
                 let n = file.read(slice_mut.as_mut());
                 Completion::Read(slice_mut, n, handle)
             }
+            Operation::SyncAll(file, handle) => Completion::SyncAll(file.sync_all(), handle),
+            Operation::SyncData(file, handle) => Completion::SyncData(file.sync_data(), handle),
         }
     }
 }
@@ -47,6 +49,7 @@ pub struct IO {
     kqueue: c_int,
     pending: VecDeque<kevent>,
     events: Vec<kevent>,
+    sync_operations: Vec<Operation>,
 }
 
 impl IO {
@@ -60,10 +63,11 @@ impl IO {
             kqueue,
             pending: VecDeque::with_capacity(queue_depth),
             events: unsafe { vec![zeroed(); queue_depth] },
+            sync_operations: Vec::new(),
         })
     }
 
-    fn flush(&mut self, changes: usize, duration: Duration) -> usize {
+    fn flush(&mut self, changes: usize, duration: Duration) -> io::Result<usize> {
         let events_ptr = self.events.as_mut_ptr();
 
         let timeout = timespec {
@@ -83,10 +87,10 @@ impl IO {
         };
 
         if completed_events < 0 {
-            eprintln!("Operation will fail: {}", io::Error::last_os_error());
+            return Err(io::Error::last_os_error());
         }
 
-        completed_events as usize
+        Ok(completed_events as usize)
     }
 
     fn fill_change_list(&mut self) -> usize {
@@ -102,7 +106,10 @@ impl IO {
 }
 
 impl DriverOS for IO {
-    fn accept(&mut self, socket: TcpListener) -> OperationHandle<io::Result<(TcpStream, SocketAddr)>> {
+    fn accept(
+        &mut self,
+        socket: TcpListener,
+    ) -> OperationHandle<io::Result<(TcpStream, SocketAddr)>> {
         let handle = OperationHandle::default();
         let fd = socket.as_raw_fd();
         let operation_ptr = Box::into_raw(Box::new(Operation::Accept(socket, handle.clone())));
@@ -120,10 +127,15 @@ impl DriverOS for IO {
         handle
     }
 
-    fn send(&mut self, socket: TcpStream, buffer: Slice) -> OperationHandle<(io::Result<usize>, Slice)> {
+    fn send(
+        &mut self,
+        socket: TcpStream,
+        buffer: Slice,
+    ) -> OperationHandle<(io::Result<usize>, Slice)> {
         let handle = OperationHandle::default();
         let fd = socket.as_raw_fd();
-        let operation_ptr = Box::into_raw(Box::new(Operation::Send(socket, buffer, handle.clone())));
+        let operation_ptr =
+            Box::into_raw(Box::new(Operation::Send(socket, buffer, handle.clone())));
 
         let event = kevent {
             ident: fd as usize,
@@ -145,29 +157,12 @@ impl DriverOS for IO {
     ) -> OperationHandle<(io::Result<usize>, SliceMut)> {
         let handle = OperationHandle::default();
         let fd = socket.as_raw_fd();
-        let operation_ptr = Box::into_raw(Box::new(Operation::Receive(socket, buffer, handle.clone())));
+        let operation_ptr =
+            Box::into_raw(Box::new(Operation::Receive(socket, buffer, handle.clone())));
 
         let event = kevent {
             ident: fd as usize,
             filter: EVFILT_READ,
-            flags: EV_ADD | EV_CLEAR | EV_ONESHOT,
-            fflags: 0,
-            data: 0,
-            udata: operation_ptr as *mut c_void,
-        };
-
-        self.pending.push_back(event);
-        handle.clone()
-    }
-
-    fn write(&mut self, file: File, buffer: Slice) -> OperationHandle<(io::Result<usize>, Slice)> {
-        let handle = OperationHandle::default();
-        let fd = file.as_raw_fd();
-        let operation_ptr = Box::into_raw(Box::new(Operation::Write(file, buffer, handle.clone())));
-
-        let event = kevent {
-            ident: fd as usize,
-            filter: EVFILT_WRITE,
             flags: EV_ADD | EV_CLEAR | EV_ONESHOT,
             fflags: 0,
             data: 0,
@@ -178,22 +173,48 @@ impl DriverOS for IO {
         handle
     }
 
-    fn read(&mut self, file: File, buffer: SliceMut) -> OperationHandle<(io::Result<usize>, SliceMut)> {
+    fn write(&mut self, file: File, buffer: Slice) -> OperationHandle<(io::Result<usize>, Slice)> {
         let handle = OperationHandle::default();
-        let fd = file.as_raw_fd();
-        let operation_ptr = Box::into_raw(Box::new(Operation::Read(file, buffer, handle.clone())));
+        let operation = Operation::Write(file, buffer, handle.clone());
 
-        let event = kevent {
-            ident: fd as usize,
-            filter: EVFILT_READ,
-            flags: EV_ADD | EV_CLEAR | EV_ONESHOT,
-            fflags: 0,
-            data: 0,
-            udata: operation_ptr as *mut c_void,
-        };
+        // File writes are not supported by kqueue
+        // source: https://man.freebsd.org/cgi/man.cgi?query=kqueue
+        self.sync_operations.push(operation);
 
-        self.pending.push_back(event);
-        handle.clone()
+        handle
+    }
+
+    fn read(
+        &mut self,
+        file: File,
+        buffer: SliceMut,
+    ) -> OperationHandle<(io::Result<usize>, SliceMut)> {
+        let handle = OperationHandle::default();
+        let operation = Operation::Read(file, buffer, handle.clone());
+
+        // In kqueue a file is considered ready to be read from when the cursor is not at the end of the file
+        // which is not useful for this runtime.
+        // source: https://man.freebsd.org/cgi/man.cgi?query=kqueue
+        self.sync_operations.push(operation);
+        handle
+    }
+
+    fn sync_all(&mut self, file: File) -> OperationHandle<io::Result<()>> {
+        let handle = OperationHandle::default();
+        let operation = Operation::SyncAll(file, handle.clone());
+
+        // fsync is not supported by kqueue
+        self.sync_operations.push(operation);
+        handle
+    }
+
+    fn sync_data(&mut self, file: File) -> OperationHandle<io::Result<()>> {
+        let handle = OperationHandle::default();
+        let operation = Operation::SyncAll(file, handle.clone());
+
+        // fsync is not supported by kqueue
+        self.sync_operations.push(operation);
+        handle
     }
 
     fn poll(&mut self) -> io::Result<impl Iterator<Item = Completion>> {
@@ -202,15 +223,25 @@ impl DriverOS for IO {
 
     fn poll_timeout(&mut self, duration: Duration) -> io::Result<impl Iterator<Item = Completion>> {
         let added_events = self.fill_change_list();
-        let completed_events = self.flush(added_events, duration);
+        let timeout = if self.sync_operations.is_empty() {
+            duration
+        } else {
+            Duration::from_millis(0)
+        };
+        let completed_events = self.flush(added_events, timeout)?;
 
-        let results = self.events[..completed_events].iter().map(|event| {
+        let async_results = self.events[..completed_events].iter().map(|event| {
             let operation_ptr = event.udata as *mut Operation;
             let operation = unsafe { Box::from_raw(operation_ptr) };
             Completion::from(*operation)
         });
 
-        Ok(results)
+        let sync_results = self
+            .sync_operations
+            .drain(..)
+            .map(|operation| Completion::from(operation));
+
+        Ok(async_results.chain(sync_results))
     }
 }
 
